@@ -9,7 +9,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "ff0727b87d7100415a72d0128cf4cf4d5361ff9ebed7cc363c5fc0dad71adbd2"
+      "sha256": "a819a96163d924293cfebae79cdc69e1dd80969a141b5b4db4aa6997113e3328"
     },
     {
       "path": "kernel.html",
@@ -21,7 +21,7 @@
     },
     {
       "path": "service-worker.js",
-      "sha256": "a8216be7a0ceda3ad41e913d6a4541067fd5bf246c2a658affe2d0937d47f441"
+      "sha256": "26c3fc7ffd7f0a2ed5a20b74c87db2c6ecb31fb4ae54d122900440ca16f33823"
     },
     {
       "path": "src/admin-request.js",
@@ -29,11 +29,11 @@
     },
     {
       "path": "src/api-client.js",
-      "sha256": "83721210478826845c2864dbfac591fb8a12a318e5b699e66db5cbfb2279de00"
+      "sha256": "dd622536715f8c975bdd4778e1538002931869dda2578b14c132447ea3e6f746"
     },
     {
       "path": "src/app.js",
-      "sha256": "d4a58eee6e942e965c29a8d8f5a9ce048eda39e9c938fa69a3ea0c440d35bab5"
+      "sha256": "e72cc08819378f19569a2d4420e07c359800d6d62edbb5aee360d99e7be7aca7"
     },
     {
       "path": "src/approval-kernel.js",
@@ -41,7 +41,7 @@
     },
     {
       "path": "src/approval-result-text.js",
-      "sha256": "cbc5e036b6d8f0280439b65c3d350fe84c1b6a5f57164f8741b160c259c8bb07"
+      "sha256": "8dbdd6d494272f40632ea6f87f97f0db862eaf16376a684e73f5eb4b47b06be2"
     },
     {
       "path": "src/approval-submission.js",

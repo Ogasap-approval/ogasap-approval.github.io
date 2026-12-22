@@ -439,7 +439,7 @@ function adminRequestFromBody(body) {
 
 export class AdminApprovalAbandonedError extends Error {
   constructor() {
-    super("the signing context changed before the approval was sent");
+    super("the signing context changed before the request was sent");
     this.name = "AdminApprovalAbandonedError";
   }
 }
@@ -727,7 +727,10 @@ export async function submitPaymentSign(approval, phoneSharePackage, backendOrig
   return validateResponseBody("payment_sign_result_v1", result);
 }
 
-export async function enrollApprovalCredential(enrollment, phoneSharePackage, backendOrigin) {
+// `assertStillValid` (here and in requestMigration) stops the call until it is sent, with AdminApprovalAbandonedError:
+// a share that was locked or replaced meanwhile neither signs nor registers anything. The answer is always verified,
+// since it says whether the passkey was registered.
+export async function enrollApprovalCredential(enrollment, phoneSharePackage, backendOrigin, { assertStillValid } = {}) {
   const body = JSON.stringify(enrollment);
   const bodyBytes = utf8Encode(body);
   const auth = await signedApprovalHeaders({
@@ -735,8 +738,10 @@ export async function enrollApprovalCredential(enrollment, phoneSharePackage, ba
     path: ENROLL_CREDENTIAL_PATH,
     bodyBytes,
     phoneSharePackage,
-    backendOrigin
+    backendOrigin,
+    assertStillValid: abandonGuard(assertStillValid)
   });
+  abandonGuard(assertStillValid)?.();
   const response = await fetch(apiUrl(ENROLL_CREDENTIAL_PATH, {}, backendOrigin), {
     method: "POST",
     headers: {
@@ -760,7 +765,7 @@ export async function enrollApprovalCredential(enrollment, phoneSharePackage, ba
 // minted passkey. The backend stores it as PENDING (awaiting_approval) and does
 // NOT register anything until an operator approves. Both calls reuse the same
 // signed auth + signed-response verification as the rest of the API.
-export async function requestMigration(request, phoneSharePackage, backendOrigin) {
+export async function requestMigration(request, phoneSharePackage, backendOrigin, { assertStillValid } = {}) {
   const body = JSON.stringify(request);
   const bodyBytes = utf8Encode(body);
   const auth = await signedApprovalHeaders({
@@ -768,8 +773,10 @@ export async function requestMigration(request, phoneSharePackage, backendOrigin
     path: MIGRATION_REQUEST_PATH,
     bodyBytes,
     phoneSharePackage,
-    backendOrigin
+    backendOrigin,
+    assertStillValid: abandonGuard(assertStillValid)
   });
+  abandonGuard(assertStillValid)?.();
   const response = await fetch(apiUrl(MIGRATION_REQUEST_PATH, {}, backendOrigin), {
     method: "POST",
     headers: {

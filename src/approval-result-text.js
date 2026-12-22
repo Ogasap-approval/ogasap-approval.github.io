@@ -179,6 +179,9 @@ export function credentialEnrollmentFailedText(done, error, { what = "credential
 }
 
 export function migrationRequestFailedText(error) {
+  if (error?.code === "migration_in_progress") {
+    return "A move to a new phone is already waiting for this approver. An operator must approve or reject it on the backend.";
+  }
   return isServerBusy(error)
     ? "The server was busy and did not confirm whether it registered the migration request. Wait a moment before requesting again."
     : error?.message ?? "Migration request failed";

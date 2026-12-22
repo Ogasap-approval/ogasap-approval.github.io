@@ -129,6 +129,7 @@ const ids = [
   "finishQrEnrollmentButton",
   "createBackupButton",
   "startMigrationButton",
+  "migrationNote",
   "enrollmentFile",
   "qrScanner",
   "qrScannerTitle",
@@ -209,6 +210,10 @@ const state = {
   qrEnrollPending: false,
   migrationRequired: false,
   pendingMigrationId: "",
+  // Replaced whenever the passkey, the share or the backend is (endMigration): an answer that belongs to an older
+  // one says nothing about this device.
+  migrationContext: {},
+  migrationRequesting: false,
   migrationPollActive: false,
   migrationPollTimer: 0,
   kernelReady: false,
@@ -227,6 +232,17 @@ function setStatus(message, level = "normal") {
   els.runtimeStatus.title = message;
   els.runtimeStatus.setAttribute("aria-label", `Status: ${message}`);
   els.statusModalText.textContent = message;
+}
+
+// Where a move to this phone stands. It has its own line in Settings because the status line is taken over by the
+// next poll within the same instant. An empty message removes it.
+function setMigrationNote(message, level = "normal") {
+  els.migrationNote.textContent = message;
+  els.migrationNote.className = level === "normal" ? "status-line" : `status-line ${level}`;
+  els.migrationNote.classList.toggle("hidden", !message || !state.phoneSharePackage);
+  if (message && state.phoneSharePackage) {
+    setStatus(message, level);
+  }
 }
 
 function showStatusModal() {
@@ -1236,6 +1252,7 @@ function renderEnrollment() {
   els.enablePrfButton.classList.toggle("hidden", !canEnablePrfStorage());
   els.createBackupButton.classList.toggle("hidden", !enrolled);
   els.startMigrationButton.classList.toggle("hidden", !(enrolled && state.migrationRequired));
+  els.migrationNote.classList.toggle("hidden", !(enrolled && els.migrationNote.textContent));
   renderUnlockGate();
   renderIntegrity();
   renderAppVersion();
@@ -1353,6 +1370,7 @@ function parseEnrollmentPackageText(text) {
 // allowed origin. Best-effort: needs a configured backend origin and an exported
 // public key (older records / public-only locked records may lack it).
 async function enrollCredentialWithBackend(credential = state.webauthnCredential) {
+  const isCurrent = migrationGuard();
   const pkg = state.phoneSharePackage;
   if (!state.backendOrigin || !pkg || !credential?.credential_id) {
     return false;
@@ -1371,8 +1389,30 @@ async function enrollCredentialWithBackend(credential = state.webauthnCredential
     alg: credential.public_key_alg,
     rp_id: credential.rp_id,
     allowed_origins: [window.location.origin]
-  }, pkg, state.backendOrigin);
+  }, pkg, state.backendOrigin, { assertStillValid: isCurrent });
   return true;
+}
+
+// Both ways a device reaches the backend's enrollment end here: enrolling with a backend already saved, and saving
+// the backend on an enrolled device. A new phone always takes the second (its backend cannot be saved before it is
+// enrolled), so the migration button has to be offered from either.
+function showBackendEnrollmentFailure(context, done, error, options) {
+  if (context !== state.migrationContext) {
+    return;
+  }
+  if (error instanceof AdminApprovalAbandonedError) {
+    setMigrationNote("The app locked before this phone was registered. Tap Save Backend to try again.", "warning");
+    return;
+  }
+  if (error.code === "context_already_enrolled") {
+    // New-phone case: the approver context already has a passkey, so this device cannot self-enroll. It must go
+    // through operator-approved migration instead (Request Migration → operator approves on the backend).
+    state.migrationRequired = true;
+    renderEnrollment();
+    setMigrationNote("This approver already has a device. Tap Request Migration to move approval to this phone.", "warning");
+    return;
+  }
+  setStatus(credentialEnrollmentFailedText(done, error, options), "warning");
 }
 
 async function enrollFromPackage(pkg) {
@@ -1408,6 +1448,8 @@ async function enrollFromPackage(pkg) {
   state.selectedBundleId = "";
   state.phoneSharePackage = pkg;
   state.webauthnCredential = storedCredential;
+  // A move asked for with the previous passkey is not this passkey's.
+  endMigration();
   state.shareStorageRequiresPrfUnlock = Boolean(prfWrap);
   state.prfWrapKey = prfWrap?.wrapKey ?? null;
   state.prfSaltBase64url = prfWrap?.saltBase64url ?? "";
@@ -1423,17 +1465,9 @@ async function enrollFromPackage(pkg) {
   sendKernelState();
   setStatus(prfWrap ? "Device enrolled with WebAuthn PRF storage" : "Device enrolled. Tap Enable PRF in Settings to test PRF storage.", prfWrap ? "normal" : "warning");
   if (state.backendOrigin) {
+    const context = state.migrationContext;
     await enrollCredentialWithBackend(credential).catch((error) => {
-      if (error.code === "context_already_enrolled") {
-        // New-phone case: the approver context already has a passkey, so this
-        // device cannot self-enroll. It must go through operator-approved
-        // migration instead (Request Migration → confirm on old phone → approve).
-        state.migrationRequired = true;
-        renderEnrollment();
-        setStatus("This approver already has a device. Tap Request Migration to move approval to this phone.", "warning");
-        return;
-      }
-      setStatus(credentialEnrollmentFailedText("Device enrolled locally", error, { what: "backend credential enrollment" }), "warning");
+      showBackendEnrollmentFailure(context, "Device enrolled locally", error, { what: "backend credential enrollment" });
     });
   }
   pollPendingBundles();
@@ -1624,6 +1658,10 @@ async function saveBackendFromSettings() {
   await authorizeBackendOriginChange(origin);
   const storageOptions = backendOriginStorageOptions();
   await saveBackendOrigin(origin, storageOptions);
+  // Saving the same backend again does not end a move it is still being asked about.
+  if (origin !== state.backendOrigin || !(state.pendingMigrationId || state.migrationRequesting)) {
+    endMigration();
+  }
   state.backendOrigin = origin;
   state.backendOriginRequiresPrfUnlock = Boolean(storageOptions.prfWrapKey);
   // Different backend, different trust context: anything fetched from the previous one is discarded
@@ -1638,8 +1676,9 @@ async function saveBackendFromSettings() {
   renderEnrollment();
   setStatus("Backend saved");
   if (state.phoneSharePackage && state.webauthnCredential) {
+    const context = state.migrationContext;
     await enrollCredentialWithBackend().catch((error) => {
-      setStatus(credentialEnrollmentFailedText("Backend saved", error), "warning");
+      showBackendEnrollmentFailure(context, "Backend saved", error);
     });
   }
   pollPendingBundles();
@@ -1942,6 +1981,24 @@ async function createAndExportBackup() {
 // (awaiting_approval) on share-possession proof, then this device polls until an
 // operator approves it on the backend. There is no old-phone confirmation step.
 async function startMigration() {
+  const context = state.migrationContext;
+  state.migrationRequesting = true;
+  try {
+    await sendMigrationRequest(context);
+  } catch (error) {
+    if (context === state.migrationContext) {
+      throw error instanceof AdminApprovalAbandonedError
+        ? new Error("The app locked before the request was sent. Tap Request Migration again.")
+        : error;
+    }
+  } finally {
+    if (context === state.migrationContext) {
+      state.migrationRequesting = false;
+    }
+  }
+}
+
+async function sendMigrationRequest(context) {
   const pkg = state.phoneSharePackage;
   const credential = state.webauthnCredential;
   if (!pkg || !credential?.credential_id) {
@@ -1961,10 +2018,30 @@ async function startMigration() {
     alg: credential.public_key_alg,
     rp_id: credential.rp_id,
     allowed_origins: [window.location.origin]
-  }, pkg, state.backendOrigin);
+  }, pkg, state.backendOrigin, { assertStillValid: migrationGuard() });
+  if (context !== state.migrationContext) {
+    return;
+  }
   state.pendingMigrationId = result.migration_id;
-  setStatus("Migration requested. An operator must approve it on the backend — keep this open; the device activates automatically once approved.");
+  setMigrationNote("Migration requested. An operator must approve it on the backend — keep this open; the device activates automatically once approved.");
   pollMigrationUntilResolved(result.migration_id);
+}
+
+// Still the passkey, share and backend this was started with, and not locked since.
+function migrationGuard() {
+  const context = state.migrationContext;
+  const lockGeneration = state.lockGeneration;
+  return () => state.migrationContext === context && state.lockGeneration === lockGeneration;
+}
+
+// The passkey, the share or the backend changed: nothing known about a move applies any more.
+function endMigration() {
+  stopMigrationPoll();
+  state.migrationContext = {};
+  state.migrationRequesting = false;
+  state.migrationRequired = false;
+  state.pendingMigrationId = "";
+  setMigrationNote("");
 }
 
 function stopMigrationPoll() {
@@ -1984,8 +2061,9 @@ function pollMigrationUntilResolved(migrationId) {
     if (!state.migrationPollActive || state.pendingMigrationId !== migrationId) {
       return;
     }
-    if (bundlePoll.paused) {
-      // An approval is in flight. This poll waits its turn rather than competing with it.
+    if (bundlePoll.paused || !state.phoneSharePackage || !state.backendOrigin) {
+      // An approval is in flight, and this poll waits its turn rather than competing with it; or the app is locked,
+      // and there is no share to sign with.
       state.migrationPollTimer = setTimeout(tick, MIGRATION_POLL_INTERVAL_MS);
       return;
     }
@@ -1995,25 +2073,28 @@ function pollMigrationUntilResolved(migrationId) {
       const status = await pollMigration(migrationId, state.phoneSharePackage, state.backendOrigin, {
         assertStillValid: () => !isCancelled() && state.migrationPollActive && state.pendingMigrationId === migrationId
       });
+      if (!state.migrationPollActive || state.pendingMigrationId !== migrationId) {
+        return;
+      }
       if (status.status === "approved") {
         stopMigrationPoll();
         state.migrationRequired = false;
         state.pendingMigrationId = "";
-        hideQrModal();
-        setStatus("Migration approved — this device is now active.");
+        setMigrationNote("Migration approved — this device is now active.");
         renderEnrollment();
         pollPendingBundles({ queueIfBusy: true });
         return;
       }
       if (status.status === "rejected" || status.status === "not_found") {
         stopMigrationPoll();
-        setStatus(`Migration ${status.status}.`, "warning");
+        state.pendingMigrationId = "";
+        // `not_found` is also what an approved move becomes once the server stops keeping it.
+        setMigrationNote(status.status === "rejected"
+          ? "Migration rejected. The old device is still the active one."
+          : "This migration request is no longer open. If this phone cannot approve payments, tap Request Migration again.", "warning");
         renderEnrollment();
         return;
       }
-      els.qrModalText.textContent = status.status === "awaiting_approval"
-        ? "Old device confirmed. Waiting for operator approval on the backend…"
-        : "Waiting for your old device to confirm…";
       busyStreak = 0;
     } catch (error) {
       // Transient (offline / nonce churn) — keep polling. A busy server is asked again later, not in 3s.
@@ -2065,9 +2146,7 @@ async function resetEnrollment() {
   state.prfWrapKey = null;
   state.prfSaltBase64url = "";
   state.approvedBundleIds.clear();
-  stopMigrationPoll();
-  state.migrationRequired = false;
-  state.pendingMigrationId = "";
+  endMigration();
   stopQrScanner();
   renderEnrollment();
   renderRecentApprovals();
@@ -2910,9 +2989,8 @@ async function init() {
     setStatus(error.message, "error");
   }));
   els.startMigrationButton.addEventListener("click", () => startMigration().catch((error) => {
-    hideQrModal();
     // A busy answer does not say whether the request was registered (approval-result-text.js).
-    setStatus(migrationRequestFailedText(error), error instanceof ServerBusyError ? "warning" : "error");
+    setMigrationNote(migrationRequestFailedText(error), error instanceof ServerBusyError ? "warning" : "error");
   }));
   els.qrModalClose.addEventListener("click", () => hideQrModal());
   els.qrModalSecretCopy.addEventListener("click", () => copyRecoveryCode());
