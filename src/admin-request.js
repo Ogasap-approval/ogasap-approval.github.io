@@ -166,6 +166,16 @@ export function unrecognisedRequestNeedsHolder(snapshot) {
   return snapshot.autoSignable !== true;
 }
 
+/**
+ * Is the bank flow waiting on something right now: a live request to sign (whether this phone signs it unattended
+ * or a person must look at it), or a person being waited for in the Nordea ID app? The poll stays fast while it is.
+ * A suppression on its own (`ready`, a backoff, nothing to do) is NOT waiting, although the snapshot shows it.
+ */
+export function adminRequestIsActive(snapshot) {
+  if (bankApprovalIsOutstanding(snapshot)) return true;
+  return Boolean(snapshot?.visible && !snapshot.suppression);
+}
+
 export function createAdminRequestController({ fetchPendingAdminRequest, validateAdminInput }) {
   if (typeof fetchPendingAdminRequest !== "function" || typeof validateAdminInput !== "function") {
     throw new TypeError("createAdminRequestController requires fetchPendingAdminRequest and validateAdminInput");
@@ -199,21 +209,34 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
   let flowProgress = null;
   let dismissedIdentity = "";
   let approving = false;
+  // THE LAST VERIFIED ANSWER, KEPT ACROSS A "SERVER BUSY" (api-client.js ServerBusyError). That answer proves nothing
+  // about the server's state, so wiping the screen on it would take down a Nordea ID prompt or an unrecognised request
+  // the holder is acting on, for as long as the server stays busy. What was shown stays shown, but it is no longer
+  // known to be current: nothing is signed from it (canApprove false, approve() refuses) until a read answers again.
+  let stale = false;
 
   const controller = {
     // Resolves to WHAT THIS FETCH SAW — { fetched, current, hasRequest, suppression, flowProgress } —
     // so a caller can tell "the service said nothing is wanted" from "the fetch failed" or "a newer
     // refresh overtook this one". The controller's own state handling does not depend on it.
-    async refresh() {
+    // `fetchOnce` (optional) answers this one refresh in place of the endpoint: the poll run's consolidated read.
+    // `options` (optional) is handed to the fetch: `{ assertStillValid }`, the caller's guard, which the signed read
+    // checks after every await (api-client.js signedRead), so a pass or chain that ends mid-read signs no more.
+    async refresh(fetchOnce, options) {
       const startedAt = ++generation;
       let fetched;
       try {
-        fetched = await fetchPendingAdminRequest();
-      } catch {
+        fetched = await (fetchOnce ?? fetchPendingAdminRequest)(options);
+      } catch (fetchError) {
+        const busy = fetchError?.name === "ServerBusyError";
         if (startedAt === generation) {
-          current = null; error = ""; suppression = null; bankWaiting = false; flowProgress = null;
+          if (busy) {
+            stale = true;
+          } else {
+            current = null; error = ""; suppression = null; bankWaiting = false; flowProgress = null; stale = false;
+          }
         }
-        return { fetched: false, current: startedAt === generation };
+        return { fetched: false, current: startedAt === generation, ...(busy ? { busy: true } : {}) };
       }
       // An ENVELOPE — { adminInput, suppression } — destructured explicitly rather than sniffed, so a
       // fetcher returning the wrong shape reads as "nothing pending" loudly rather than silently.
@@ -232,7 +255,7 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
         // A suppression is only meaningful as the NEWEST answer, so it is written under the same
         // generation guard as everything else.
         if (startedAt === generation) {
-          current = null; error = ""; suppression = why; bankWaiting = waiting; flowProgress = progress;
+          current = null; error = ""; suppression = why; bankWaiting = waiting; flowProgress = progress; stale = false;
         }
         return seen();
       }
@@ -250,6 +273,7 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
           suppression = null;
           bankWaiting = waiting;
           flowProgress = progress;
+          stale = false;
         }
         return seen();
       }
@@ -262,6 +286,7 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
         suppression = null;
         bankWaiting = waiting;
         flowProgress = progress;
+        stale = false;
       } catch (validationError) {
         if (startedAt !== generation) return seen();
         // Keep it visible with its reason: silently hiding an underivable request leaves an operator
@@ -271,6 +296,7 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
         suppression = null;
         bankWaiting = waiting;
         flowProgress = progress;
+        stale = false;
       }
       return seen();
     },
@@ -289,8 +315,9 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
           visible: true,
           action: current.action,
           error,
-          // Never approvable without a derived meaning, and never while an approval is already running.
-          canApprove: Boolean(current.action) && !approving,
+          // Never approvable without a derived meaning, never while an approval is already running, and never from
+          // what a busy answer left on screen.
+          canApprove: Boolean(current.action) && !approving && !stale,
           // Whether the caller may sign this in the background. Derived from the SAME action object
           // the panel would render, so "what is shown" and "what may go unshown" cannot disagree. An
           // unverifiable request is never auto-signable, because it has no derived action at all.
@@ -298,7 +325,8 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
           suppression: null,
           bankApprovalWaiting,
           identity: current.identity,
-          flowProgress
+          flowProgress,
+          stale
         };
       }
       // The bank's wait outlives the request that confirmed it. Reported even when the last poll
@@ -308,7 +336,7 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
         return {
           visible: true, action: null, error: "", canApprove: false,
           suppression: BANK_APPROVAL_SUPPRESSION, bankApprovalWaiting: true,
-          identity: BANK_APPROVAL_IDENTITY, autoSignable: false, flowProgress
+          identity: BANK_APPROVAL_IDENTITY, autoSignable: false, flowProgress, stale
         };
       }
       // Visible, with its reason, never approvable — the same shape as an underivable request above,
@@ -322,13 +350,13 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
         if (identity !== dismissedIdentity) {
           return {
             visible: true, action: null, error: "", canApprove: false, suppression, identity,
-            bankApprovalWaiting: false, autoSignable: false, flowProgress
+            bankApprovalWaiting: false, autoSignable: false, flowProgress, stale
           };
         }
       }
       return {
         visible: false, action: null, error: "", canApprove: false, suppression: null,
-        bankApprovalWaiting: false, autoSignable: false, flowProgress
+        bankApprovalWaiting: false, autoSignable: false, flowProgress, stale
       };
     },
 
@@ -345,6 +373,8 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
       // A dismissed request is not "currently displayed"; visibility and approvability must agree,
       // or the button state becomes the only guard and a programmatic path bypasses it.
       if (approved.identity === dismissedIdentity) return { ok: false, reason: "dismissed" };
+      // Kept on screen through a busy answer, not confirmed since: never signed (see `stale`).
+      if (stale) return { ok: false, reason: "stale" };
       if (approving) return { ok: false, reason: "already_approving" };
 
       approving = true;
@@ -353,7 +383,8 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
       // superseded must stop exactly where a lock would stop it.
       const isStillValid = () => startedAt === epoch && isCurrent();
       try {
-        const signed = await sign(approved.input, approved.action, context);
+        // `isStillValid` goes to the signer too: it is asked immediately before the signature and inside it.
+        const signed = await sign(approved.input, approved.action, { ...context, isStillValid });
         // Lock, reset or a backend change during signing invalidates the context this share was
         // produced for. Refuse to submit rather than send it somewhere it was never meant for.
         if (!isStillValid()) return { ok: false, reason: "context_changed" };
@@ -372,6 +403,11 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
         // screen inviting a duplicate approval.
         if (current?.identity === approved.identity) { current = null; error = ""; }
         return { ok: true, result };
+      } catch (error) {
+        // Stopped by its own guard (a lock, a reset, a backend change, a superseded pass) while signing,
+        // preparing or verifying: the same answer as noticing it between steps.
+        if (!isStillValid()) return { ok: false, reason: "context_changed" };
+        throw error;
       } finally {
         approving = false;
       }
@@ -399,6 +435,7 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
       bankWaiting = false;
       flowProgress = null;
       dismissedIdentity = "";
+      stale = false;
     },
 
     /**
@@ -444,8 +481,11 @@ export function createAdminRequestController({ fetchPendingAdminRequest, validat
         // has been running longer than a date-box is worth must stop rather than sign into a refusal.
         if (Date.now() - startedAtMs > deadlineMs) return { ok: false, reason: "deadline", steps };
 
-        await controller.refresh();
+        const seen = await controller.refresh(undefined, { assertStillValid: valid });
         if (!valid()) return { ok: false, reason: "context_changed", steps };
+        // The server said it is busy: what is on screen is the last verified answer, not a fresh one. The chain stops
+        // here, neither finished nor failed; the poll runs it again once the server answers.
+        if (seen?.busy) return { ok: false, reason: "server_busy", steps };
 
         const snap = controller.snapshot();
         // Nothing left to sign. Either the sequence is complete or it is waiting on the human in the

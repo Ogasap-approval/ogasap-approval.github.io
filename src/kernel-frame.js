@@ -6,6 +6,7 @@ import {
   cancelledBeforeSendResult,
   elapsedText,
   interruptedApprovalResult,
+  serverBusyBeforeSendResult,
   serverVerificationStatus,
   serverVerificationText,
   submissionScreenText
@@ -485,6 +486,9 @@ const PAYMENT_AUTHORIZATION_ATTEMPTS = 5;
 const PAYMENT_AUTHORIZATION_RETRY_MS = 1200;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// A busy server is retried inside the same attempt budget, but never held for long under the do-not-close
+// screen: whatever is left is finished by the shell's background round.
+const PAYMENT_AUTHORIZATION_BUSY_MAX_MS = 5_000;
 
 const AUTHORIZATION_LEFT_FOR_LATER = "Bundle approved. The app locked before the bank authorization was finished; it finishes by itself the next time the app is open and unlocked.";
 
@@ -511,6 +515,18 @@ async function runPaymentAuthorizationRound({ lockEpoch }) {
     } catch (error) {
       if (cancelled()) {
         setStatus(AUTHORIZATION_LEFT_FOR_LATER, "warning");
+        return;
+      }
+      if (error?.name === "ServerBusyError") {
+        // Previously this ended the round like any failure. The server has not judged anything, so it is
+        // asked again within the existing attempt bound; the approval itself is untouched either way.
+        if (attempt < PAYMENT_AUTHORIZATION_ATTEMPTS - 1) {
+          setStatus("Bundle approved. Server busy — retrying the bank authorization", "warning");
+          // Retry-After (already clamped by the client) or the default, never longer than this screen should hold.
+          await sleep(Math.min(PAYMENT_AUTHORIZATION_BUSY_MAX_MS, error.retryAfterMs ?? PAYMENT_AUTHORIZATION_BUSY_MAX_MS));
+          continue;
+        }
+        setStatus("Bundle approved. The server is busy; the bank authorization finishes by itself while the app is open and unlocked.", "warning");
         return;
       }
       // Never downgrade the approval. The money is approved and submitted; what failed is the
@@ -728,6 +744,11 @@ async function approveBundle() {
           message: "Approval cancelled by app lock. Nothing was sent.",
           level: "warning"
         });
+        return;
+      }
+      if (error.name === "ServerBusyError") {
+        const busyResult = serverBusyBeforeSendResult();
+        showApprovalResult(bundle.bundle_id, busyResult, { message: busyResult.detail, level: "warning" });
         return;
       }
       const failedResult = {

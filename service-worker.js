@@ -19,7 +19,7 @@ import {
   manifestPathForPrecacheUrl
 } from "./src/sw-integrity.js";
 
-const CACHE_NAME = "approval-approve-prod-v114";
+const CACHE_NAME = "approval-approve-prod-v121";
 const MANIFEST_URL = "./manifest-sha256.json";
 const PRECACHE_URLS = [
   "./",
@@ -47,6 +47,8 @@ const PRECACHE_URLS = [
   "./src/polling-capabilities.js",
   "./src/qr-encode.js",
   "./src/qr-decode.js",
+  "./src/response-schemas.js",
+  "./src/json-schema-validate.js",
   "./src/vendor/jsqr.js",
   "./src/sign-task-worker.js",
   "./src/signing-session.js",

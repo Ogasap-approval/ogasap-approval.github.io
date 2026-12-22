@@ -21,27 +21,27 @@
     },
     {
       "path": "service-worker.js",
-      "sha256": "0dd54442e561cba51fbe12ccdb2cbbf7e0c1ee726fcb6996f2a9e7f0e285db83"
+      "sha256": "a8216be7a0ceda3ad41e913d6a4541067fd5bf246c2a658affe2d0937d47f441"
     },
     {
       "path": "src/admin-request.js",
-      "sha256": "75bedccc48c518ef73a6395b29f7c7bcc0ad6962a29a003a7435eab4ebcfb701"
+      "sha256": "c2dae0f93f1ca10334d379a1fdfd8b36995997f7c49a7692f54043e78f77f4bf"
     },
     {
       "path": "src/api-client.js",
-      "sha256": "6448f6ac16321bdca57f6154d84f472100f5513e48d409cf9905c12d7cf05d8e"
+      "sha256": "83721210478826845c2864dbfac591fb8a12a318e5b699e66db5cbfb2279de00"
     },
     {
       "path": "src/app.js",
-      "sha256": "8eb3ad63fe70fb56b7f4702ebd5244a0dc2208b9fe172c50f5cee56dde4be7d0"
+      "sha256": "d4a58eee6e942e965c29a8d8f5a9ce048eda39e9c938fa69a3ea0c440d35bab5"
     },
     {
       "path": "src/approval-kernel.js",
-      "sha256": "5f85f25bdaddf1746a086034606f293cb3731964645c2ccb20140696d1901108"
+      "sha256": "7e2a0e063f5589282e5792fd5f8182dbc0ee271a5e29347cfd63bdb1b08f62ef"
     },
     {
       "path": "src/approval-result-text.js",
-      "sha256": "3d907ffca6f12f33846787cc70b3bc015a7e7b51e8bd83f447d22cc9ff5a63c0"
+      "sha256": "cbc5e036b6d8f0280439b65c3d350fe84c1b6a5f57164f8741b160c259c8bb07"
     },
     {
       "path": "src/approval-submission.js",
@@ -133,7 +133,7 @@
     },
     {
       "path": "src/kernel-frame.js",
-      "sha256": "27886cb3794d8d3d052b0aefb8a066f9012871706a1c67532d7dc6a913a4267e"
+      "sha256": "4292ce622e7a4f1e6dfcf21bd79b40d2e2e09ba3d3022d48dfa892df00e0f344"
     },
     {
       "path": "src/payment-grouping.js",
@@ -157,7 +157,7 @@
     },
     {
       "path": "src/response-schemas.js",
-      "sha256": "03b86231ce642c4f94c48f31847005df62a997db6f4f2f9fd771218ec6bde883"
+      "sha256": "6e5088b767f5596b118a8ee73fd538643533dd04edcf1bae2ece564d4eddda8e"
     },
     {
       "path": "src/sign-task-worker.js",
@@ -181,7 +181,7 @@
     },
     {
       "path": "src/submission-guard.js",
-      "sha256": "9faeaaa21403e60a89a5cabe84224c1af1cf09bbef113dfa99bb57035253edb7"
+      "sha256": "428e814c0bc00dfd04831e8201893ddeea544fc47b00c2d2af1317299cef045e"
     },
     {
       "path": "src/sw-integrity.js",

@@ -3,6 +3,7 @@ import {
   dispatchBundleApproval,
   fetchPendingPaymentSign,
   fetchWebauthnChallengeNonce,
+  guardedSigningOptions,
   submitPaymentSign
 } from "./api-client.js";
 import { APP_INTEGRITY_GRAPH, assertResourcesIntegrity } from "./integrity.js";
@@ -204,13 +205,15 @@ export async function authorizePendingPayments({
   if (typeof recognizeBundle !== "function") {
     throw new Error("payment authorization requires a way to recognize the holder's own bundles");
   }
+  const stillActive = () => !(signal?.aborted || isCancelled());
   const assertActive = () => {
-    if (signal?.aborted || isCancelled()) {
+    if (!stillActive()) {
       throw new Error("Payment authorization cancelled by app lock");
     }
   };
 
-  const { paymentSignInput, suppression } = await fetchPending(phoneSharePackage, backendOrigin);
+  // The guard goes into the read itself: a lock during its nonce round-trip stops it before the share signs again.
+  const { paymentSignInput, suppression } = await fetchPending(phoneSharePackage, backendOrigin, { assertStillValid: stillActive });
   if (!paymentSignInput) {
     return { authorized: false, reason: suppression ?? "nothing_pending" };
   }
@@ -232,12 +235,15 @@ export async function authorizePendingPayments({
   // The same integrity gate the payment signatures pass through: never produce a signature from a
   // resource graph that has not just been verified.
   await assertIntegrity(integrityManifest, SIGN_WORKER_GRAPH);
+  // Asked again here, immediately before signing: a lock while the integrity check was awaited stops it unsigned.
+  assertActive();
   onStatus("Finishing the payment authorization with the bank");
 
   // validateNordeaPaymentSignInputV1 runs inside this call and returns the visible action derived from
-  // the SIGNED bodies — so what is reported below describes the bytes, not the server's claim.
+  // the SIGNED bodies — so what is reported below describes the bytes, not the server's claim. Each signature
+  // asks the guard again after its digests are awaited (guardedSigningOptions), so a lock during them stops it.
   const { signatures, visible_payment_authorization: visibleAuthorization } =
-    await signInput(paymentSignInput, phoneSharePackage);
+    await signInput(paymentSignInput, phoneSharePackage, guardedSigningOptions(assertActive));
   assertActive();
 
   const result = await submitSigned(
@@ -248,7 +254,7 @@ export async function authorizePendingPayments({
     },
     phoneSharePackage,
     backendOrigin,
-    { assertStillValid: () => !(signal?.aborted || isCancelled()) }
+    { assertStillValid: stillActive }
   );
   return { authorized: true, result, visibleAuthorization, bundleId };
 }

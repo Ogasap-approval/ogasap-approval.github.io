@@ -27,7 +27,16 @@ const ADMIN_APPROVAL_PATH = "/api/approval/admin-approval";
 // poll from an un-updated PWA while an added endpoint is simply never called by one.
 const PENDING_PAYMENT_SIGN_PATH = "/api/approval/pending-payment-sign";
 const PAYMENT_SIGN_PATH = "/api/approval/payment-sign";
+// The four poll reads above in one signed GET (approval_poll_response_v1). A server that predates it answers
+// 404, and the poll then goes back to the four endpoints (createApprovalPollSource).
+const APPROVAL_POLL_PATH = "/api/approval/poll";
 const BACKEND_RESPONSE_HEADER = "X-Approval-Backend-Response";
+// Not CORS-safelisted: readable cross-origin because the approval and migration routers list it in
+// Access-Control-Expose-Headers (nofipa-payments). Where it is not exposed it reads as null, and callers fall back to
+// their own default backoff.
+const RETRY_AFTER_HEADER = "Retry-After";
+export const SERVER_BUSY_RETRY_AFTER_MIN_MS = 2_000;
+export const SERVER_BUSY_RETRY_AFTER_MAX_MS = 60_000;
 const EMPTY_BODY = new Uint8Array();
 
 // #6: validate a backend response body against its versioned schema, failing
@@ -74,6 +83,78 @@ export class ApprovalNotSentError extends Error {
     this.name = "ApprovalNotSentError";
     this.sent = false;
   }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The UNSIGNED threshold-outage answer, the one unsigned answer not treated as "not signed by company shares".
+// (Ported from nofipa-approve #99.)
+//
+// When the backend's threshold workers are down or saturated it cannot sign, and it answers unsigned with status 503,
+// Retry-After: 5 and one of exactly two bodies (nofipa-payments, as merged with #176):
+//   {"error":"threshold_workers_unavailable","retryable":true}
+//       a backend-auth check the workers could not run (approval.js and migration.js requireBackendAuth);
+//   {"ok":false,"error":"threshold_workers_unavailable","retryable":true,"message":"..."}
+//       the global error handler, when signing the answer is what failed (server.js, thresholdUnavailableBody).
+//
+// Anybody on the path can send those bytes, so NOTHING in them is trusted. Matching them changes one thing only: the
+// phone says a fixed local "server busy" and asks again later, instead of an error that reads as tampering. No field
+// reaches state, the screen or any decision; the error below carries none of them (the message text is never shown).
+// The only input taken from the response is the Retry-After header, clamped, and only as a wait before retrying. It is
+// never evidence of what the server did: an approval answered this way is still unverified.
+//
+// The match is exact on purpose. Any other unsigned body, any other status, any other key or value, or a response
+// carrying a signature header at all goes through the ordinary verification and fails as it always has.
+// ---------------------------------------------------------------------------------------------------
+const THRESHOLD_OUTAGE_ERROR = "threshold_workers_unavailable";
+// The global handler's fixed sentence, byte for byte (nofipa-payments src/services/threshold/errors.js
+// THRESHOLD_UNAVAILABLE_MESSAGE). Any other text is not this response.
+const THRESHOLD_OUTAGE_MESSAGE = "The server could not check signatures just now (it is busy or restarting). Try again in a moment.";
+
+export const SERVER_BUSY_MESSAGE = "Server busy — try again in a moment";
+
+export class ServerBusyError extends Error {
+  constructor(retryAfterMs = null) {
+    super(SERVER_BUSY_MESSAGE);
+    this.name = "ServerBusyError";
+    // Clamped wait from Retry-After, or null when the header was absent, unreadable or not exposed.
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export function isUnsignedThresholdOutage(captured) {
+  if (!captured || captured.status !== 503) {
+    return false;
+  }
+  // A signature header of any kind, even an empty or broken one, means ordinary verification decides.
+  if (captured.attestation !== null && captured.attestation !== undefined) {
+    return false;
+  }
+  let body;
+  try {
+    body = JSON.parse(captured.bodyText);
+  } catch {
+    return false;
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return false;
+  }
+  const keys = Object.keys(body).sort().join(",");
+  if (body.error !== THRESHOLD_OUTAGE_ERROR || body.retryable !== true) {
+    return false;
+  }
+  if (keys === "error,retryable") {
+    return true;
+  }
+  return keys === "error,message,ok,retryable" && body.ok === false && body.message === THRESHOLD_OUTAGE_MESSAGE;
+}
+
+// Delta-seconds only ("5"). An HTTP-date, a fraction, a negative or anything else reads as unreadable.
+export function retryAfterDelayMs(headerValue) {
+  if (typeof headerValue !== "string" || !/^\s*\d{1,6}\s*$/u.test(headerValue)) {
+    return null;
+  }
+  const ms = Number(headerValue.trim()) * 1000;
+  return Math.min(SERVER_BUSY_RETRY_AFTER_MAX_MS, Math.max(SERVER_BUSY_RETRY_AFTER_MIN_MS, ms));
 }
 
 function parseJsonBody(response, bodyText) {
@@ -186,6 +267,7 @@ async function captureResponse(response) {
     status: response.status,
     ok: response.ok,
     attestation: response.headers.get(BACKEND_RESPONSE_HEADER),
+    retryAfter: response.headers.get(RETRY_AFTER_HEADER),
     bodyText: await response.text()
   };
 }
@@ -198,6 +280,11 @@ async function verifyCapturedResponse(captured, {
   requestClientNonce = "-",
   assertStillValid
 }) {
+  // Before the signature check, which it would otherwise fail as "not signed by company shares". Nothing of the body
+  // is passed on: see ServerBusyError.
+  if (isUnsignedThresholdOutage(captured)) {
+    throw new ServerBusyError(retryAfterDelayMs(captured.retryAfter));
+  }
   const bodyBytes = utf8Encode(captured.bodyText);
   const body = parseJsonBody(captured, captured.bodyText);
   await verifyBackendResponseAttestation({
@@ -282,28 +369,58 @@ export async function fetchWebauthnChallengeNonce(phoneSharePackage, backendOrig
   return { challengeNonce: body.challenge_nonce, challengeNonceExpiresAt: body.expires_at };
 }
 
-// Nordea ADMIN approval (nordea_admin_input_v1). Operator-created drafts are fetched and approved
-// over the PHONE-authenticated channel, exactly like payment bundles: creating a draft needs the
-// operator's admin token, but AUTHORIZING one needs a share holder. Neither can do it alone.
-export async function fetchPendingAdminRequest(phoneSharePackage, backendOrigin) {
+// ONE SIGNED READ (a GET of the poll or one of its four endpoints), stopped by a lock wherever it is.
+// `assertStillValid` (optional, () => boolean) is the rejection's guard (submitBundleRejection): false throws
+// PollCancelledError after every await, through the nonce and its verification, the backend-auth signature, right
+// before the GET and through the answer's verification, so a lock during the round-trip signs nothing more and
+// sends nothing more. Resolves with the captured answer and `verify()`, which checks it with the same guard.
+async function signedRead(path, phoneSharePackage, backendOrigin, { assertStillValid } = {}) {
+  const guard = typeof assertStillValid === "function"
+    ? () => {
+      if (!assertStillValid()) {
+        throw new PollCancelledError();
+      }
+      return true;
+    }
+    : undefined;
   const auth = await signedApprovalHeaders({
     method: "GET",
-    path: PENDING_ADMIN_REQUEST_PATH,
+    path,
     phoneSharePackage,
-    backendOrigin
+    backendOrigin,
+    assertStillValid: guard
   });
-  const response = await fetch(apiUrl(PENDING_ADMIN_REQUEST_PATH, {}, backendOrigin), {
+  guard?.();
+  const captured = await captureResponse(await fetch(apiUrl(path, {}, backendOrigin), {
     method: "GET",
     headers: auth.headers,
     cache: "no-store"
-  });
-  const body = await verifiedJsonResponse(response, {
-    method: "GET",
-    path: PENDING_ADMIN_REQUEST_PATH,
-    phoneSharePackage,
-    requestServerNonce: auth.serverNonce,
-    requestClientNonce: auth.clientNonce
-  });
+  }));
+  return {
+    captured,
+    verify: () => {
+      guard?.();
+      return verifyCapturedResponse(captured, {
+        method: "GET",
+        path,
+        phoneSharePackage,
+        requestServerNonce: auth.serverNonce,
+        requestClientNonce: auth.clientNonce,
+        assertStillValid: guard
+      });
+    }
+  };
+}
+
+// Nordea ADMIN approval (nordea_admin_input_v1). Operator-created drafts are fetched and approved
+// over the PHONE-authenticated channel, exactly like payment bundles: creating a draft needs the
+// operator's admin token, but AUTHORIZING one needs a share holder. Neither can do it alone.
+export async function fetchPendingAdminRequest(phoneSharePackage, backendOrigin, options = {}) {
+  const read = await signedRead(PENDING_ADMIN_REQUEST_PATH, phoneSharePackage, backendOrigin, options);
+  return adminRequestFromBody(await read.verify());
+}
+
+function adminRequestFromBody(body) {
   validateResponseBody("pending_admin_request_response_v1", body);
   // An ENVELOPE, not the bare input. `admin_input: null` alone cannot tell a holder apart from
   // "nothing to do" and "the service refused to mint one, and here is why" — and the second is the
@@ -327,10 +444,35 @@ export class AdminApprovalAbandonedError extends Error {
   }
 }
 
+// The two halves of a background POST's guard (`assertStillValid`, () => boolean), for submitAdminApproval and
+// submitPaymentSign. Before the send, false throws AdminApprovalAbandonedError and nothing leaves. After it, the
+// request is never aborted (it is on the wire and its outcome is the server's), but the answer is not verified
+// either: false stops the verification before the share signs again, and the outcome is left unknown for the
+// next round to read, as the rejection does after its POST (submitBundleRejection).
+function abandonGuard(assertStillValid) {
+  if (typeof assertStillValid !== "function") return undefined;
+  return () => {
+    if (!assertStillValid()) {
+      throw new AdminApprovalAbandonedError();
+    }
+    return true;
+  };
+}
+
+function unverifiedAnswerGuard(assertStillValid) {
+  if (typeof assertStillValid !== "function") return undefined;
+  return () => {
+    if (!assertStillValid()) {
+      throw new Error("the app locked before the answer could be verified");
+    }
+  };
+}
+
 /**
- * `assertStillValid` is re-checked immediately before the request goes out. Preparing an approval
- * involves a nonce round-trip and a backend-auth signature, and a lock or backend change during
- * that window must not still result in a POST.
+ * `assertStillValid` is checked after every await of the preparation (the nonce round-trip and the backend-auth
+ * signature) and again immediately before the request goes out: a lock or backend change during that window
+ * stops it, with AdminApprovalAbandonedError, before the share signs again. Once sent, the request is never
+ * aborted, and its answer is verified only while it stays true (unverifiedAnswerGuard).
  */
 export async function submitAdminApproval(approval, phoneSharePackage, backendOrigin, { assertStillValid } = {}) {
   const body = JSON.stringify(approval);
@@ -340,7 +482,8 @@ export async function submitAdminApproval(approval, phoneSharePackage, backendOr
     path: ADMIN_APPROVAL_PATH,
     bodyBytes,
     phoneSharePackage,
-    backendOrigin
+    backendOrigin,
+    assertStillValid: abandonGuard(assertStillValid)
   });
   // LAST controllable moment: everything above (hashing, the nonce, the backend-auth signature) is
   // preparation, and an invalidation during it must stop the send.
@@ -358,7 +501,8 @@ export async function submitAdminApproval(approval, phoneSharePackage, backendOr
     path: ADMIN_APPROVAL_PATH,
     phoneSharePackage,
     requestServerNonce: auth.serverNonce,
-    requestClientNonce: auth.clientNonce
+    requestClientNonce: auth.clientNonce,
+    assertStillValid: unverifiedAnswerGuard(assertStillValid)
   });
   return validateResponseBody("admin_approval_result_v1", result);
 }
@@ -370,25 +514,12 @@ export async function submitAdminApproval(approval, phoneSharePackage, backendOr
 // authorization before executing them. That request names payments by bank-assigned ids, so it cannot
 // be signed until the POST has returned — hence a second round rather than part of the bundle approval.
 // ---------------------------------------------------------------------------------------------------
-export async function fetchPendingPaymentSign(phoneSharePackage, backendOrigin) {
-  const auth = await signedApprovalHeaders({
-    method: "GET",
-    path: PENDING_PAYMENT_SIGN_PATH,
-    phoneSharePackage,
-    backendOrigin
-  });
-  const response = await fetch(apiUrl(PENDING_PAYMENT_SIGN_PATH, {}, backendOrigin), {
-    method: "GET",
-    headers: auth.headers,
-    cache: "no-store"
-  });
-  const body = await verifiedJsonResponse(response, {
-    method: "GET",
-    path: PENDING_PAYMENT_SIGN_PATH,
-    phoneSharePackage,
-    requestServerNonce: auth.serverNonce,
-    requestClientNonce: auth.clientNonce
-  });
+export async function fetchPendingPaymentSign(phoneSharePackage, backendOrigin, options = {}) {
+  const read = await signedRead(PENDING_PAYMENT_SIGN_PATH, phoneSharePackage, backendOrigin, options);
+  return paymentSignFromBody(await read.verify());
+}
+
+function paymentSignFromBody(body) {
   validateResponseBody("pending_payment_sign_response_v1", body);
   return {
     paymentSignInput: body.payment_sign_input ?? null,
@@ -396,12 +527,173 @@ export async function fetchPendingPaymentSign(phoneSharePackage, backendOrigin) 
   };
 }
 
+// ---------------------------------------------------------------------------------------------------
+// The consolidated poll.
+//
+// Every authenticated request costs the server three threshold operations (a signed nonce, the request's
+// signature checked, a signed answer), and a poll used to make four of them. GET /api/approval/poll answers
+// all four reads at once, each under its own key and each exactly the body its own endpoint would send, so
+// it is checked against the same schema and read by the same function as before.
+// ---------------------------------------------------------------------------------------------------
+
+// The server does not have the endpoint (it predates it). The poll goes back to the four endpoints.
+export class ApprovalPollUnsupportedError extends Error {
+  constructor(status) {
+    super(`approval backend has no consolidated poll (${status})`);
+    this.name = "ApprovalPollUnsupportedError";
+    this.status = status;
+  }
+}
+
+const POLL_PARTS = Object.freeze({
+  pendingBundles: { key: "pending_bundles", read: pendingBundlesFromBody },
+  recentApprovals: { key: "recent_approvals", read: recentApprovalsFromBody },
+  adminRequest: { key: "pending_admin_request", read: adminRequestFromBody },
+  paymentSign: { key: "pending_payment_sign", read: paymentSignFromBody }
+});
+
+// Each part is read on its own, so a part that fails its schema fails only the caller that wanted it, as
+// its own endpoint would have. A part the server left out is absent here: that caller asks its own endpoint.
+function approvalPollParts(body) {
+  const parts = {};
+  for (const [name, { key, read }] of Object.entries(POLL_PARTS)) {
+    if (body[key] === undefined) {
+      continue;
+    }
+    try {
+      parts[name] = { value: read(body[key]) };
+    } catch (error) {
+      parts[name] = { error };
+    }
+  }
+  return parts;
+}
+
+// The server's part names, in its order. `/api/approval/poll` is all four; a run that needs fewer names them in
+// the (signed) path, so the server does not prepare what this run will not read: a payment authorization is
+// asked for only by the timed runs that sign one.
+const POLL_PART_KEYS = Object.freeze(Object.values(POLL_PARTS).map((part) => part.key));
+
+function approvalPollPath(partNames) {
+  const keys = Object.entries(POLL_PARTS).filter(([name]) => partNames.includes(name)).map(([, part]) => part.key);
+  return keys.length === POLL_PART_KEYS.length ? APPROVAL_POLL_PATH : `${APPROVAL_POLL_PATH}/${keys.join(",")}`;
+}
+
+export async function fetchApprovalPoll(phoneSharePackage, backendOrigin, partNames = Object.keys(POLL_PARTS), options = {}) {
+  const path = approvalPollPath(partNames);
+  const read = await signedRead(path, phoneSharePackage, backendOrigin, options);
+  const { captured } = read;
+  // Read before the signature, because an older server's 404 is not signed: it has no route to sign from.
+  // Nothing is trusted from it. All it can do is send this phone back to the four signed endpoints, which
+  // anyone able to forge it could equally achieve by dropping the answer.
+  if (captured.status === 404 || captured.status === 405) {
+    throw new ApprovalPollUnsupportedError(captured.status);
+  }
+  const body = await read.verify();
+  validateResponseBody("approval_poll_response_v1", body);
+  return approvalPollParts(body);
+}
+
+export class PollCancelledError extends Error {
+  constructor() {
+    super("poll cancelled: the share it was started for is gone");
+    this.name = "PollCancelledError";
+  }
+}
+
+/**
+ * Where one poll run's INITIAL reads come from.
+ *
+ *   begin(share, origin, parts, { isCancelled })   opens a run; `parts` names the reads this run will make.
+ *                                                   Returns { take(part) }.
+ *   take(part, { assertStillValid })                resolves to what that part's own fetcher would have; the
+ *                                                   optional guard is the taker's own, for a fallback it starts
+ *
+ * The cycle is handed only to the run's own initial reads (the bundle read, the admin pass the run STARTED, the
+ * timed payment round), so nothing else can ever read its answer: a chain refresh after a submitted step always
+ * asks the endpoint. Each named part is answered once from ONE consolidated request, sent on the first take; a
+ * second take, or a part not named, asks the endpoint. A part the server left out asks the endpoint. A failed
+ * consolidated request is that failure for every part taken from it, exactly as if each endpoint had failed. A
+ * 404/405 sends this backend back to the four endpoints for the rest of the session.
+ *
+ * NOTHING IS SIGNED FOR A RUN THAT HAS BEEN CANCELLED. `isCancelled` is asked before every request this cycle
+ * starts, the consolidated one and every fallback alike, and they are all started after an await: a 404, or an
+ * answer that left a part out, can arrive after the app was locked, and the fallback it would start signs with
+ * the share it captured. A cancelled take rejects with PollCancelledError and sends nothing. A request already on its
+ * way is handed the same guard and stops at its next await, before the share signs again (signedRead).
+ */
+export function createApprovalPollSource({
+  fetchPoll = fetchApprovalPoll,
+  fetchers = {
+    pendingBundles: fetchPendingBundles,
+    recentApprovals: fetchRecentApprovals,
+    adminRequest: fetchPendingAdminRequest,
+    paymentSign: fetchPendingPaymentSign
+  }
+} = {}) {
+  const unsupported = new Set();
+
+  return {
+    begin(share, origin, parts = Object.keys(POLL_PARTS), { isCancelled = () => false } = {}) {
+      const wanted = Object.keys(POLL_PARTS).filter((name) => parts.includes(name));
+      const taken = new Set();
+      let request = null;
+      // Also handed to every request, so a lock while one is already on its way stops it too (signedRead).
+      const guarded = { assertStillValid: () => !isCancelled() };
+      const send = (fetch, stillValid = () => true) => {
+        if (isCancelled() || !stillValid()) {
+          throw new PollCancelledError();
+        }
+        return fetch();
+      };
+      // A part asked of its own endpoint answers to the run's guard AND the taker's own (`options.assertStillValid`):
+      // a taker that has given up on its read (an admin pass past its fetch timeout) starts no request of its own.
+      // The consolidated request is shared by every taker, so it answers to the run's guard alone.
+      const endpoint = (name, { assertStillValid: stillValid = () => true } = {}) => send(
+        () => fetchers[name](share, origin, { assertStillValid: () => !isCancelled() && stillValid() }),
+        stillValid
+      );
+      return {
+        async take(name, options = {}) {
+          if (!Object.hasOwn(POLL_PARTS, name)) {
+            throw new Error(`unknown poll part "${name}"`);
+          }
+          if (!share || !origin || !wanted.includes(name) || taken.has(name) || unsupported.has(origin)) {
+            return endpoint(name, options);
+          }
+          taken.add(name);
+          request ??= send(() => fetchPoll(share, origin, wanted, guarded));
+          let received;
+          try {
+            received = await request;
+          } catch (error) {
+            if (error instanceof ApprovalPollUnsupportedError) {
+              unsupported.add(origin);
+              return endpoint(name, options);
+            }
+            throw error;
+          }
+          const part = received[name];
+          if (!part) {
+            return endpoint(name, options);
+          }
+          if (part.error) {
+            throw part.error;
+          }
+          return part.value;
+        }
+      };
+    }
+  };
+}
+
 /**
  * Send the holder's shares for every request of one authorization.
  *
- * `assertStillValid` is re-checked immediately before the send, for the same reason it is on the admin
- * path: preparing this involves a nonce round-trip and a backend-auth signature, and a lock or context
- * change during that window must stop the POST rather than merely be noticed afterwards.
+ * `assertStillValid` is checked through the preparation (the nonce round-trip and the backend-auth signature, after
+ * every await) and again immediately before the send: a lock or context change during that window stops it before
+ * the share signs again, and certainly before the POST. A sent POST is never aborted; its answer is verified only
+ * while the guard holds, so a lock during the verification leaves the outcome unknown and the share unused.
  */
 export async function submitPaymentSign(approval, phoneSharePackage, backendOrigin, { assertStillValid } = {}) {
   const body = JSON.stringify(approval);
@@ -411,7 +703,8 @@ export async function submitPaymentSign(approval, phoneSharePackage, backendOrig
     path: PAYMENT_SIGN_PATH,
     bodyBytes,
     phoneSharePackage,
-    backendOrigin
+    backendOrigin,
+    assertStillValid: abandonGuard(assertStillValid)
   });
   if (typeof assertStillValid === "function" && !assertStillValid()) {
     throw new AdminApprovalAbandonedError();
@@ -422,12 +715,14 @@ export async function submitPaymentSign(approval, phoneSharePackage, backendOrig
     body,
     cache: "no-store"
   });
+  // Sent: never aborted. A lock from here leaves the outcome unknown; repeating the round is safe.
   const result = await verifiedJsonResponse(response, {
     method: "POST",
     path: PAYMENT_SIGN_PATH,
     phoneSharePackage,
     requestServerNonce: auth.serverNonce,
-    requestClientNonce: auth.clientNonce
+    requestClientNonce: auth.clientNonce,
+    assertStillValid: unverifiedAnswerGuard(assertStillValid)
   });
   return validateResponseBody("payment_sign_result_v1", result);
 }
@@ -494,33 +789,16 @@ export async function requestMigration(request, phoneSharePackage, backendOrigin
 }
 
 // NEW phone: poll a pending migration's status until an operator approves/rejects.
-export async function pollMigration(migrationId, phoneSharePackage, backendOrigin) {
-  const path = `${MIGRATION_REQUEST_PATH}/${migrationId}`;
-  const auth = await signedApprovalHeaders({
-    method: "GET",
-    path,
-    phoneSharePackage,
-    backendOrigin
-  });
-  const response = await fetch(apiUrl(path, {}, backendOrigin), {
-    method: "GET",
-    headers: auth.headers,
-    cache: "no-store"
-  });
-  const result = await verifiedJsonResponse(response, {
-    method: "GET",
-    path,
-    phoneSharePackage,
-    requestServerNonce: auth.serverNonce,
-    requestClientNonce: auth.clientNonce
-  });
-  return validateResponseBody("migration_status_response_v1", result);
+// A timed read (app.js pollMigrationUntilResolved), so it takes the poll reads' guard (signedRead).
+export async function pollMigration(migrationId, phoneSharePackage, backendOrigin, options = {}) {
+  const read = await signedRead(`${MIGRATION_REQUEST_PATH}/${migrationId}`, phoneSharePackage, backendOrigin, options);
+  return validateResponseBody("migration_status_response_v1", await read.verify());
 }
 
 // Signing options for a share that must stop the moment the app locks, without touching the core (whose
 // hash is the protocol release id). `guard()` throws; it runs at the blinding draw, the last step before
 // the share's exponentiation and after every await inside the signature, so a locked share never signs.
-function guardedSigningOptions(guard) {
+export function guardedSigningOptions(guard) {
   if (typeof guard !== "function") {
     return {};
   }
@@ -617,25 +895,14 @@ function normalizePendingBundles(body) {
   return [];
 }
 
-export async function fetchPendingBundles(phoneSharePackage, backendOrigin) {
-  const auth = await signedApprovalHeaders({
-    method: "GET",
-    path: PENDING_BUNDLES_PATH,
-    phoneSharePackage,
-    backendOrigin
-  });
-  const response = await fetch(apiUrl(PENDING_BUNDLES_PATH, {}, backendOrigin), {
-    method: "GET",
-    headers: auth.headers,
-    cache: "no-store"
-  });
-  const body = await verifiedJsonResponse(response, {
-    method: "GET",
-    path: PENDING_BUNDLES_PATH,
-    phoneSharePackage,
-    requestServerNonce: auth.serverNonce,
-    requestClientNonce: auth.clientNonce
-  });
+export async function fetchPendingBundles(phoneSharePackage, backendOrigin, options = {}) {
+  const read = await signedRead(PENDING_BUNDLES_PATH, phoneSharePackage, backendOrigin, options);
+  return pendingBundlesFromBody(await read.verify());
+}
+
+// One function per poll read turns its verified body into what the caller gets, used by its own endpoint and
+// by the consolidated poll alike, so the same server data reads the same whichever way it came.
+function pendingBundlesFromBody(body) {
   validateResponseBody("pending_bundles_response_v1", body);
   return normalizePendingBundles(body);
 }
@@ -650,25 +917,12 @@ function normalizeRecentApprovals(body) {
   return [];
 }
 
-export async function fetchRecentApprovals(phoneSharePackage, backendOrigin) {
-  const auth = await signedApprovalHeaders({
-    method: "GET",
-    path: RECENT_APPROVALS_PATH,
-    phoneSharePackage,
-    backendOrigin
-  });
-  const response = await fetch(apiUrl(RECENT_APPROVALS_PATH, {}, backendOrigin), {
-    method: "GET",
-    headers: auth.headers,
-    cache: "no-store"
-  });
-  const body = await verifiedJsonResponse(response, {
-    method: "GET",
-    path: RECENT_APPROVALS_PATH,
-    phoneSharePackage,
-    requestServerNonce: auth.serverNonce,
-    requestClientNonce: auth.clientNonce
-  });
+export async function fetchRecentApprovals(phoneSharePackage, backendOrigin, options = {}) {
+  const read = await signedRead(RECENT_APPROVALS_PATH, phoneSharePackage, backendOrigin, options);
+  return recentApprovalsFromBody(await read.verify());
+}
+
+function recentApprovalsFromBody(body) {
   validateResponseBody("recent_approvals_response_v1", body);
   return normalizeRecentApprovals(body);
 }

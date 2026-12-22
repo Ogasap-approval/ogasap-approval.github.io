@@ -344,6 +344,31 @@ export const RESPONSE_SCHEMAS = {
   })
 };
 
+// GET /api/approval/poll: the four poll reads in one signed answer, composed from their own schemas. Each key
+// holds a body carrying that schema's version, and api-client.js checks each body against its full schema on
+// its own, so one malformed part fails only the read that wanted it, as its own endpoint would have. A key may
+// be absent: that read is then asked of its own endpoint.
+const APPROVAL_POLL_PARTS = Object.freeze({
+  pending_bundles: "pending_bundles_response_v1",
+  recent_approvals: "recent_approvals_response_v1",
+  pending_admin_request: "pending_admin_request_response_v1",
+  pending_payment_sign: "pending_payment_sign_response_v1"
+});
+
+RESPONSE_SCHEMAS.approval_poll_response_v1 = schema("approval_poll_response_v1", {
+  type: "object",
+  additionalProperties: false,
+  required: ["version"],
+  properties: {
+    version: { const: "approval_poll_response_v1" },
+    ...Object.fromEntries(Object.entries(APPROVAL_POLL_PARTS).map(([key, name]) => [key, {
+      type: "object",
+      required: ["version"],
+      properties: { version: RESPONSE_SCHEMAS[name].properties.version }
+    }]))
+  }
+});
+
 export function responseSchema(name) {
   const found = RESPONSE_SCHEMAS[name];
   if (!found) {

@@ -156,6 +156,37 @@ export function approvalLockedStatus() {
   return "The app locked after the approval was sent. Unlock to see whether the server recorded it.";
 }
 
+// The approval stopped before its request left the phone because the server said it was busy while the phone
+// was still preparing (a nonce fetch). Final, and safe to repeat: nothing was sent.
+export function serverBusyBeforeSendResult() {
+  return {
+    status: "warning",
+    title: "Server busy",
+    detail: "Nothing was sent. The server could not check signatures just then; approve again in a moment."
+  };
+}
+
+// AN UNSIGNED "SERVER BUSY" ANSWER TO A REQUEST THAT CHANGES SOMETHING PROVES NOTHING ABOUT WHAT THE SERVER DID. The
+// server may have stored a credential enrollment, or created a migration request, before it found it could not sign
+// its answer. So these say the outcome is unknown, never that it failed or that nothing was registered.
+const isServerBusy = (error) => error?.name === "ServerBusyError";
+
+// `done` is what did happen ("Device enrolled locally"); `what` names the enrollment in the failure line.
+export function credentialEnrollmentFailedText(done, error, { what = "credential enrollment" } = {}) {
+  return isServerBusy(error)
+    ? `${done}; the server was busy and did not confirm whether it registered this device's credential. Check again in a moment before enrolling again.`
+    : `${done}; ${what} failed: ${error?.message}`;
+}
+
+export function migrationRequestFailedText(error) {
+  return isServerBusy(error)
+    ? "The server was busy and did not confirm whether it registered the migration request. Wait a moment before requesting again."
+    : error?.message ?? "Migration request failed";
+}
+
+// The admin chain stopped on a busy answer: neither finished nor failed, and the poll runs it again.
+export const ADMIN_CHAIN_SERVER_BUSY_TEXT = "Bank setup paused: server busy — it continues on its own";
+
 export function cancelledBeforeSendResult() {
   return {
     status: "warning",
@@ -203,7 +234,9 @@ export function interruptedApprovalResult(outcome, { summary = "" } = {}) {
     title: "Approval outcome unknown",
     detail: outcome?.reason === "bundle_not_listed"
       ? "The server lists this bundle neither as pending nor as recently approved. Do not approve again yet; check History, or tap Check again."
-      : "The server could not be reached to confirm whether it recorded this approval. Do not approve again yet; tap Check again."
+      : outcome?.error?.name === "ServerBusyError"
+        ? "The server was busy and could not confirm whether it recorded this approval. Do not approve again yet; tap Check again."
+        : "The server could not be reached to confirm whether it recorded this approval. Do not approve again yet; tap Check again."
   };
 }
 

@@ -1,8 +1,12 @@
 import {
+  AdminApprovalAbandonedError,
+  createApprovalPollSource,
   enrollApprovalCredential,
   fetchPendingAdminRequest,
-  fetchPendingBundles,
-  fetchRecentApprovals,
+  fetchPendingPaymentSign,
+  guardedSigningOptions,
+  PollCancelledError,
+  ServerBusyError,
   pollMigration,
   requestMigration,
   submitAdminApproval,
@@ -21,13 +25,23 @@ import {
   unrecognisedRequestNeedsHolder
 } from "./admin-request.js";
 import { authorizePendingPayments } from "./approval-kernel.js";
-import { SUBMISSION_SCREEN_TITLE, submissionScreenText } from "./approval-result-text.js";
 import {
+  ADMIN_CHAIN_SERVER_BUSY_TEXT,
+  credentialEnrollmentFailedText,
+  migrationRequestFailedText,
+  SUBMISSION_SCREEN_TITLE,
+  submissionScreenText
+} from "./approval-result-text.js";
+import {
+  abandonableRead,
   ADMIN_FETCH_TIMEOUT_MS,
   createAdminRenewalPass,
   createBankAccessGuard,
   createPollScheduler,
+  createPollShell,
   createScreenWakeLock,
+  FAST_POLL_INTERVAL_MS,
+  serverBusyDelayMs,
   withBankAccessWarning,
   withTimeout
 } from "./submission-guard.js";
@@ -68,7 +82,6 @@ import {
   requestPrfWrapKey
 } from "./webauthn.js";
 
-const POLL_INTERVAL_MS = 3000;
 const RESET_CONFIRM_MS = 10000;
 // Delay between decode attempts. The native BarcodeDetector decodes in ~no time,
 // and the jsQR fallback now decodes a downscaled frame (see qr-decode.js), so a
@@ -76,6 +89,7 @@ const RESET_CONFIRM_MS = 10000;
 // sooner — without pegging the CPU during the brief scan.
 const QR_SCAN_INTERVAL_MS = 120;
 const MIGRATION_POLL_INTERVAL_MS = 3000;
+const SERVER_BUSY_POLL_STATUS = "Server busy — retrying";
 const RECOVERY_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const ids = [
   "runtimeStatus",
@@ -345,6 +359,8 @@ function lockPrfSession(message = "App locked") {
   // behind by a lock would hide the one control that can undo the lock.
   renderAdminRequest();
   sendKernelState();
+  // After the renders above: nothing seen under the share outlives it, the payment wait included.
+  pollShell.reset();
   setStatus(message, "warning");
   return true;
 }
@@ -1078,6 +1094,9 @@ function handleKernelMessage(event) {
   if (event.origin !== kernelTargetOrigin()) {
     return;
   }
+  // The kernel frame's taps never reach this document's listeners; what it reports instead is what they did.
+  // Only those reports count: its renders ("height") and echoes follow every poll (KERNEL_ACTIVITY_MESSAGES).
+  pollShell.kernelMessage(event.data.type);
 
   if (event.data.type === "ready") {
     state.kernelReady = true;
@@ -1414,7 +1433,7 @@ async function enrollFromPackage(pkg) {
         setStatus("This approver already has a device. Tap Request Migration to move approval to this phone.", "warning");
         return;
       }
-      setStatus(`Device enrolled locally; backend credential enrollment failed: ${error.message}`, "warning");
+      setStatus(credentialEnrollmentFailedText("Device enrolled locally", error, { what: "backend credential enrollment" }), "warning");
     });
   }
   pollPendingBundles();
@@ -1502,6 +1521,7 @@ async function unlockPrfShare() {
   renderEnrollment();
   sendKernelState();
   setStatus("Share unlocked");
+  pollShell.activity();
   pollPendingBundles({ queueIfBusy: true });
 }
 
@@ -1619,7 +1639,7 @@ async function saveBackendFromSettings() {
   setStatus("Backend saved");
   if (state.phoneSharePackage && state.webauthnCredential) {
     await enrollCredentialWithBackend().catch((error) => {
-      setStatus(`Backend saved; credential enrollment failed: ${error.message}`, "warning");
+      setStatus(credentialEnrollmentFailedText("Backend saved", error), "warning");
     });
   }
   pollPendingBundles();
@@ -1958,7 +1978,9 @@ function stopMigrationPoll() {
 function pollMigrationUntilResolved(migrationId) {
   stopMigrationPoll();
   state.migrationPollActive = true;
+  let busyStreak = 0;
   const tick = async () => {
+    let nextDelayMs = MIGRATION_POLL_INTERVAL_MS;
     if (!state.migrationPollActive || state.pendingMigrationId !== migrationId) {
       return;
     }
@@ -1968,7 +1990,11 @@ function pollMigrationUntilResolved(migrationId) {
       return;
     }
     try {
-      const status = await pollMigration(migrationId, state.phoneSharePackage, state.backendOrigin);
+      // A timed read: the poll's guard, plus this migration still being the one waited on, through the request.
+      const isCancelled = pollContextGuard();
+      const status = await pollMigration(migrationId, state.phoneSharePackage, state.backendOrigin, {
+        assertStillValid: () => !isCancelled() && state.migrationPollActive && state.pendingMigrationId === migrationId
+      });
       if (status.status === "approved") {
         stopMigrationPoll();
         state.migrationRequired = false;
@@ -1988,11 +2014,18 @@ function pollMigrationUntilResolved(migrationId) {
       els.qrModalText.textContent = status.status === "awaiting_approval"
         ? "Old device confirmed. Waiting for operator approval on the backend…"
         : "Waiting for your old device to confirm…";
-    } catch {
-      // Transient (offline / nonce churn) — keep polling.
+      busyStreak = 0;
+    } catch (error) {
+      // Transient (offline / nonce churn) — keep polling. A busy server is asked again later, not in 3s.
+      if (error instanceof ServerBusyError) {
+        busyStreak += 1;
+        nextDelayMs = serverBusyDelayMs({ retryAfterMs: error.retryAfterMs, consecutive: busyStreak });
+      } else {
+        busyStreak = 0;
+      }
     }
     if (state.migrationPollActive && state.pendingMigrationId === migrationId) {
-      state.migrationPollTimer = setTimeout(tick, MIGRATION_POLL_INTERVAL_MS);
+      state.migrationPollTimer = setTimeout(tick, nextDelayMs);
     }
   };
   tick();
@@ -2043,27 +2076,98 @@ async function resetEnrollment() {
   // a reset nothing polls any more, so nothing would ever come along to take it down.
   renderAdminRequest();
   sendKernelState();
+  pollShell.reset();
   setStatus("Enrollment reset");
 }
 
 // The shell's poll loop, paused for as long as an approval is in flight (beginApprovalSubmission). Every
 // request it makes costs the server another threshold signature on the one loop that is verifying that
 // approval: on 2026-09-15 it added about 8.5s to a 25.7s approval.
+//
+// Its four reads (pending bundles, recent approvals, the admin request, the payment authorization) come from ONE
+// consolidated request per run where the server has it (createApprovalPollSource), and it runs every 3 s only
+// while something is happening, every 15 s otherwise. Every decision about that is pollShell's (createPollShell):
+// this file only reports to it.
+const pollSource = createApprovalPollSource();
+const pollShell = createPollShell({
+  bankAccessState: () => bankAccess.state,
+  rejectionPending: () => rejection.isPending(),
+  adminSnapshot: () => adminRequests.snapshot(),
+  hasShare: () => Boolean(state.phoneSharePackage)
+});
+let lastPollStartedAt = 0;
+
+// True once the context this was called under has ended, for good: the bank-access generation moved (a lock, a
+// reset, even one still awaiting WebAuthn, a new share, a backend change), or the share, the backend or the lock
+// generation changed. The generation only ever counts up, so a backend changed A -> B -> A, or a share put back,
+// never revives work started before. Asked before every request poll work starts after an await, and handed to
+// the requests and signatures themselves, so nothing is signed for a context that is gone.
+function pollContextGuard() {
+  const generation = bankAccess.generation;
+  const share = state.phoneSharePackage;
+  const origin = state.backendOrigin;
+  const lockGeneration = state.lockGeneration;
+  return () => bankAccess.generation !== generation || state.phoneSharePackage !== share || state.backendOrigin !== origin
+    || state.lockGeneration !== lockGeneration;
+}
+
 const bundlePoll = createPollScheduler({
-  intervalMs: POLL_INTERVAL_MS,
+  intervalMs: () => pollShell.intervalMs(),
   canSchedule: () => Boolean(state.phoneSharePackage && state.backendOrigin),
+  // A server that asked for a wait is not asked again before it: not by a resume, a direct call or a queued one.
+  minDelayMs: () => pollShell.busyForMs(),
   run: async ({ scheduled }) => {
+    lastPollStartedAt = Date.now();
+    // This run's INITIAL reads, and only those, come from one consolidated request: the bundle read, the first
+    // refresh of an admin pass this run starts (a joined pass has its own), and the timed payment round. It asks
+    // only for those, so the server prepares no payment draft for a run that will not sign one.
+    const parts = ["pendingBundles", "recentApprovals"];
+    if (!bankAccess.joinsPass()) {
+      parts.push("adminRequest");
+    }
+    if (scheduled) {
+      parts.push("paymentSign");
+    }
+    const isCancelled = pollContextGuard();
+    const cycle = pollSource.begin(state.phoneSharePackage, state.backendOrigin, parts, { isCancelled });
     // On EVERY run, the direct one an unlock makes included. Checking only on timed ticks is what let a
     // holder approve and leave before the first check: the approval pauses this loop, so the first tick
     // after an unlock-and-approve came too late (2026-10-18). The guard joins a pass already running.
-    bankAccess.poll();
-    const polled = pollPendingBundlesOnce();
+    // Given up on at ADMIN_FETCH_TIMEOUT_MS, after which a fallback it would still start is refused (abandonableRead).
+    bankAccess.poll({ initialFetch: abandonableRead((options) => pollShell.observe("admin", cycle.take("adminRequest", options))) });
+    const polled = pollPendingBundlesOnce(cycle);
     if (scheduled) {
-      recoverPendingPaymentAuthorization().catch(() => {});
+      recoverPendingPaymentAuthorization({
+        fetchPending: (options) => pollShell.observe("payment", cycle.take("paymentSign", options)),
+        isCancelled
+      }).catch(() => {});
     }
     return polled;
   }
 });
+pollShell.attach(bundlePoll);
+
+// What a poll showed, for noticing that it changed. Bundles by id only: reading a pending bundle re-mints its
+// transport date, so its body differs on every read without anything having happened.
+function pollFingerprint(bundles, recentApprovals) {
+  return JSON.stringify([bundles.map((bundle) => bundle?.bundle_id ?? null), recentApprovals]);
+}
+
+// A person touched the app: the next poll comes within the fast interval rather than up to 15 s later.
+function noteUserActivity() {
+  pollShell.activity();
+}
+
+// The app came back to the front (shown or focused): poll now, unless a poll has only just started. Both
+// events usually arrive together, and the second must not send a second poll.
+function pollOnReturn() {
+  pollShell.activity();
+  // Not while the server has asked for a wait: its Retry-After wins over coming back to the app.
+  if (state.phoneSharePackage && state.backendOrigin && pollShell.busyForMs() === 0
+    && Date.now() - lastPollStartedAt >= FAST_POLL_INTERVAL_MS) {
+    pollPendingBundles();
+  }
+}
 
 
 // Drops the timer and any queued follow-up (app lock, reset). Does not pause.
@@ -2071,7 +2175,8 @@ function clearPollTimer() {
   bundlePoll.cancel();
 }
 
-function schedulePendingBundlePoll(delay = POLL_INTERVAL_MS) {
+// Without a delay, whatever the cadence says now.
+function schedulePendingBundlePoll(delay) {
   bundlePoll.schedule(delay);
 }
 
@@ -2281,6 +2386,8 @@ function adminDetailRows(action) {
 
 function renderAdminRequest() {
   const snap = adminRequests.snapshot();
+  // Every admin read ends here: a change, or the flow now waiting, brings the next poll forward.
+  pollShell.adminRendered(snap);
   // THE ONE CONDITION. The panel says one thing — "go and act in your Nordea ID app" — and the only
   // state that may put it on screen is the service reporting that the bank, having been sent the
   // request that starts that approval, is waiting for exactly that. Everything else this flow does
@@ -2379,8 +2486,9 @@ function renderAdminRequest() {
 // Ordering lives in admin-request.js, tested in test/pwa-admin-request.test.mjs. app.js only
 // renders, so a stale fetch or an overlapping refresh has nowhere here to go wrong.
 const adminRequests = createAdminRequestController({
-  fetchPendingAdminRequest: () => withTimeout(
-    fetchPendingAdminRequest(state.phoneSharePackage, state.backendOrigin),
+  // `options` carries the caller's guard (a renewal pass, a chain) into the signed read.
+  fetchPendingAdminRequest: (options) => withTimeout(
+    fetchPendingAdminRequest(state.phoneSharePackage, state.backendOrigin, options),
     ADMIN_FETCH_TIMEOUT_MS
   ),
   validateAdminInput: (input) => validateNordeaAdminSigningInputV1(input)
@@ -2459,24 +2567,56 @@ function bundlesThisHolderApproved() {
 // Never throws into the refresh cycle and never touches the approval UI: a holder opening the app to
 // approve something must not be shown a failure from a background errand. Repeating it is safe by
 // construction — signing authorizes payments the bank has already created and cannot create another.
-async function recoverPendingPaymentAuthorization() {
+// `fetchPending` (optional): a timed poll run's part of its consolidated request. Without it, the endpoint.
+// `isCancelled` (optional): the poll run's own guard; without it, one taken now. Asked before the round's first
+// request and through it, immediately before it signs and through each signature, and through the submit's
+// preparation (authorizePendingPayments), so a lock or reset while it runs signs and sends nothing more under the
+// context that is gone. The holder's foreground round after an approval (kernel-frame.js) and an approval's
+// settlement never see this guard: they have their own.
+async function recoverPendingPaymentAuthorization({ fetchPending, isCancelled = pollContextGuard() } = {}) {
   if (!state.phoneSharePackage || !state.backendOrigin || !state.integrityManifest) {
     return;
   }
+  const share = state.phoneSharePackage;
+  const origin = state.backendOrigin;
+  const read = fetchPending ?? ((options) => fetchPendingPaymentSign(share, origin, options));
+  let endSigning = () => {};
   let outcome;
   try {
     outcome = await authorizePendingPayments({
-      phoneSharePackage: state.phoneSharePackage,
-      backendOrigin: state.backendOrigin,
+      phoneSharePackage: share,
+      backendOrigin: origin,
       integrityManifest: state.integrityManifest,
       // Read at call time, so a poll that has not landed yet simply means "nothing recognised this
       // cycle" rather than a wrong answer. The next poll picks it up.
-      recognizeBundle: (bundleId) => bundlesThisHolderApproved().has(bundleId)
+      recognizeBundle: (bundleId) => bundlesThisHolderApproved().has(bundleId),
+      isCancelled,
+      // The kernel hands its guard (this one, and its own signal) to the read, which stops at its next await.
+      fetchPending: (_share, _origin, options) => {
+        if (isCancelled()) {
+          throw new PollCancelledError();
+        }
+        return read(options);
+      },
+      // Called just before it signs. This round, and only this one, holds the poll fast until it ends.
+      onStatus: () => {
+        if (!isCancelled()) {
+          endSigning();
+          endSigning = pollShell.paymentSigningStarted();
+        }
+      }
     });
   } catch {
     // Silent by design: the backend alerts on a payment left waiting, and that is the channel for it.
     return;
+  } finally {
+    endSigning();
   }
+  // An answer for a share that has since gone (lock, reset, another enrollment) says nothing about this one.
+  if (isCancelled()) {
+    return;
+  }
+  pollShell.paymentOutcome(outcome);
   if (!outcome.authorized) {
     return;
   }
@@ -2548,7 +2688,16 @@ async function runAdminChain({ automatic = false, isCurrent = () => true } = {})
         if (!automatic) setStatus(`Step ${index + 1}: ${adminActionLabel(action)}`, "normal");
         renderAdminRequest();
       },
-      sign: async (input, _action, ctx) => signNordeaAdminInputV1(input, ctx.phoneSharePackage),
+      // Asked immediately before the signature, and inside it after its digests (guardedSigningOptions): a lock,
+      // reset, backend change or superseded pass stops it there. A manual chain's guard is its own (the
+      // controller's epoch); only an automatic one also answers to its pass.
+      sign: async (input, _action, ctx) => {
+        const guard = () => {
+          if (!ctx.isStillValid()) throw new AdminApprovalAbandonedError();
+        };
+        guard();
+        return signNordeaAdminInputV1(input, ctx.phoneSharePackage, guardedSigningOptions(guard));
+      },
       submit: async (input, signed, ctx) => submitAdminApproval(
         {
           request_id: input.request_id,
@@ -2572,6 +2721,7 @@ async function runAdminChain({ automatic = false, isCurrent = () => true } = {})
         outside_authorized_set: "Bank setup stopped: the bank asked for a step this app will not sign on its own",
         deadline: "Bank setup stopped because it was taking too long; it will resume by itself",
         step_limit: "Bank setup stopped after the expected number of steps",
+        server_busy: ADMIN_CHAIN_SERVER_BUSY_TEXT,
         not_approvable: "This bank request could not be verified and was not approved"
       }[outcome.reason] ?? "This bank request could not be verified and was not approved";
       setStatus(done ? `${message} (${done} step${done === 1 ? "" : "s"} completed)` : message, "warning");
@@ -2604,7 +2754,8 @@ async function runAdminChain({ automatic = false, isCurrent = () => true } = {})
       "normal"
     );
   } catch (error) {
-    setStatus(`Bank request approval failed: ${error.message}`, "warning");
+    // The chain is re-run by the poll, and nothing about the request changes by waiting: say so calmly.
+    setStatus(error instanceof ServerBusyError ? ADMIN_CHAIN_SERVER_BUSY_TEXT : `Bank request approval failed: ${error.message}`, "warning");
   } finally {
     renderAdminRequest();
   }
@@ -2625,7 +2776,7 @@ function pollPendingBundles(options = {}) {
 
 // One pass of the bundle poll. Returns false when there is nothing to poll with, which leaves the
 // timer disarmed.
-async function pollPendingBundlesOnce() {
+async function pollPendingBundlesOnce(cycle) {
   if (!state.phoneSharePackage) {
     state.pendingBundles = [];
     state.selectedBundleId = "";
@@ -2664,13 +2815,15 @@ async function pollPendingBundlesOnce() {
     if (!state.bundle) {
       setStatus("Checking for approvals");
     }
-    const [bundles, recentApprovals] = await Promise.all([
-      fetchPendingBundles(pollShare, pollBackendOrigin),
-      fetchRecentApprovals(pollShare, pollBackendOrigin)
-    ]);
+    // Answered, the bundle reader's busy streak is over; told "busy", it counts (createPollShell observe).
+    const [bundles, recentApprovals] = await pollShell.observe("bundles", Promise.all([
+      cycle.take("pendingBundles"),
+      cycle.take("recentApprovals")
+    ]));
     if (state.phoneSharePackage !== pollShare || state.backendOrigin !== pollBackendOrigin) {
       return;
     }
+    pollShell.observed("bundles", pollFingerprint(bundles, recentApprovals));
     state.recentApprovals = recentApprovals;
     renderRecentApprovals();
     const pendingBundles = bundles.filter((bundle) => !state.approvedBundleIds.has(bundle.bundle_id)
@@ -2694,6 +2847,17 @@ async function pollPendingBundlesOnce() {
     selectPendingBundle(nextBundle.bundle_id);
     setBundleReadyStatus(pendingBundles.length);
   } catch (error) {
+    // A run cancelled by a lock or reset has nothing to report: the lock's own status says what happened.
+    if (error instanceof PollCancelledError || state.phoneSharePackage !== pollShare || state.backendOrigin !== pollBackendOrigin) {
+      return true;
+    }
+    if (error instanceof ServerBusyError) {
+      // The consolidated poll or a fallback reader was answered "busy" (already counted by pollShell.observe). A calm,
+      // fixed line, and the next poll waits (createPollShell serverBusy: Retry-After, doubling, never past a minute,
+      // fast cadence held off). Nothing from that response is shown or kept (api-client.js).
+      setStatus(SERVER_BUSY_POLL_STATUS, "warning");
+      return true;
+    }
     setStatus(`Approval polling failed: ${error.message}`, "error");
   }
   return true;
@@ -2702,6 +2866,7 @@ async function pollPendingBundlesOnce() {
 async function init() {
   window.addEventListener("message", handleKernelMessage);
   window.addEventListener("popstate", () => showView(routeFromLocation()));
+  pollShell.activity();
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       handleAppHidden();
@@ -2709,8 +2874,12 @@ async function init() {
       queueAutoUnlock();
       // The browser drops a wake lock whenever the page is hidden; take it back if still submitting.
       wakeLock.handleVisibilityChange();
+      pollOnReturn();
     }
   });
+  window.addEventListener("focus", () => pollOnReturn());
+  document.addEventListener("pointerdown", noteUserActivity, { capture: true, passive: true });
+  document.addEventListener("keydown", noteUserActivity, { capture: true });
   window.addEventListener("pagehide", handleAppHidden);
   els.kernelFrame.src = kernelFrameUrl();
   els.homeButton.addEventListener("click", () => showView("approval", { history: "push" }));
@@ -2742,7 +2911,8 @@ async function init() {
   }));
   els.startMigrationButton.addEventListener("click", () => startMigration().catch((error) => {
     hideQrModal();
-    setStatus(error.message, "error");
+    // A busy answer does not say whether the request was registered (approval-result-text.js).
+    setStatus(migrationRequestFailedText(error), error instanceof ServerBusyError ? "warning" : "error");
   }));
   els.qrModalClose.addEventListener("click", () => hideQrModal());
   els.qrModalSecretCopy.addEventListener("click", () => copyRecoveryCode());

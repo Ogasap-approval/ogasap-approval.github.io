@@ -8,12 +8,20 @@
 // about 8.5s. The shell did try to stop — its "started" handler cleared the timer — but a poll that was
 // already in flight re-armed the timer in its `finally`, and from then on the loop simply kept going.
 
+import { adminRequestIsActive } from "./admin-request.js";
+
 /**
  * A self-rescheduling poll that can be paused.
  *
  *   run({ scheduled })  the poll itself. `scheduled` is true when the timer fired, false for a direct call.
  *                       Return `false` to skip rescheduling (nothing to poll with yet).
  *   canSchedule()       checked whenever the timer would be armed; false leaves it disarmed.
+ *   intervalMs          the delay before the next run: a number, or a function asked each time the timer is
+ *                       armed without an explicit delay (createPollCadence's intervalMs).
+ *   minDelayMs()        a floor under every run that is not the timer firing: whatever delay the timer is armed
+ *                       with (schedule, resume, expedite) is at least this, and a direct call made while it is
+ *                       above zero arms the timer instead of running (createPollShell busyForMs: a server that
+ *                       asked for a wait is not asked again before it).
  *
  * While paused NOTHING arms the timer and nothing runs — not a direct call, not a queued follow-up, and not
  * the `finally` of a run that was already in flight when the pause began. `resume()` polls again only if
@@ -23,14 +31,18 @@ export function createPollScheduler({
   run,
   intervalMs,
   canSchedule = () => true,
+  minDelayMs = () => 0,
   setTimer = (fn, ms) => setTimeout(fn, ms),
-  clearTimer = (handle) => clearTimeout(handle)
+  clearTimer = (handle) => clearTimeout(handle),
+  now = () => Date.now()
 }) {
   let timer = 0;
+  let dueAt = 0;
   let inFlight = false;
   let queued = false;
   let paused = false;
   let heldBack = false;
+  const interval = typeof intervalMs === "function" ? intervalMs : () => intervalMs;
 
   function clear() {
     if (timer) {
@@ -39,7 +51,8 @@ export function createPollScheduler({
     }
   }
 
-  function schedule(delayMs = intervalMs) {
+  function schedule(delayMs = interval()) {
+    delayMs = Math.max(delayMs, minDelayMs());
     clear();
     if (paused) {
       heldBack = true;
@@ -48,6 +61,7 @@ export function createPollScheduler({
     if (!canSchedule()) {
       return false;
     }
+    dueAt = now() + delayMs;
     timer = setTimer(() => {
       timer = 0;
       runNow({ scheduled: true });
@@ -64,6 +78,11 @@ export function createPollScheduler({
       if (queueIfBusy) {
         queued = true;
       }
+      return;
+    }
+    if (!scheduled && minDelayMs() > 0) {
+      // Not now: the timer runs it once the wait is over.
+      schedule();
       return;
     }
     clear();
@@ -104,7 +123,24 @@ export function createPollScheduler({
       clear();
       queued = false;
     },
-    resume(delayMs = intervalMs) {
+    // Bring an armed timer forward to at most `delayMs` from now; never pushes one back. A run in flight
+    // re-arms in its `finally` with whatever interval applies by then, and a paused or disarmed loop is
+    // left as it is.
+    expedite(delayMs) {
+      if (paused || !timer || dueAt - now() <= Math.max(delayMs, minDelayMs())) {
+        return false;
+      }
+      return schedule(delayMs);
+    },
+    // Push an armed timer back to at least `delayMs` from now; never brings one forward. A run in flight re-arms in
+    // its `finally` with the floor that applies by then.
+    postpone(delayMs) {
+      if (paused || !timer || dueAt - now() >= delayMs) {
+        return false;
+      }
+      return schedule(delayMs);
+    },
+    resume(delayMs = interval()) {
       if (!paused) {
         return false;
       }
@@ -126,6 +162,210 @@ export function createPollScheduler({
       return queued;
     }
   };
+}
+
+// HOW OFTEN AN UNLOCKED PHONE POLLS.
+//
+// Every poll costs the server threshold signatures: the backend-auth nonce is company-signed, the request's
+// backend-auth signature is verified, and the answer is company-signed. Four endpoints every 3 s came to about
+// 1.1 s of server CPU per refresh, some 37 % of a core for each phone left open on the desk. Most of that time
+// nothing is happening, so an idle phone polls every 15 s and goes back to 3 s the moment anything could be:
+//
+//   - a person did something (createPollShell.activity): the app was opened, shown or focused, unlocked, touched,
+//     or the kernel reported an approval or rejection the holder started (KERNEL_ACTIVITY_MESSAGES). Never a
+//     render, a resize or a state echo: those follow every poll, and counting them would keep the poll fast forever;
+//   - something is being waited for (isBusy, decided by the shell from the same predicates its screens use);
+//   - something just changed: a read came back different from the same read before it.
+//
+// Each of the last two lasts RECENT_ACTIVITY_MS. Nothing is shown that was not shown before; while idle a change
+// can only appear up to 15 s later.
+export const FAST_POLL_INTERVAL_MS = 3000;
+export const IDLE_POLL_INTERVAL_MS = 15_000;
+export const RECENT_ACTIVITY_MS = 60_000;
+
+// How long to wait after the server said it is busy (api-client.js ServerBusyError; ported from nofipa-approve #99).
+// Retry-After when it could be read (already clamped to 2-60s by the client), otherwise 5s; doubled for each
+// consecutive busy answer and never more than a minute, so an outage costs the server one poll a minute per phone.
+export const SERVER_BUSY_DEFAULT_DELAY_MS = 5_000;
+export const SERVER_BUSY_MAX_DELAY_MS = 60_000;
+
+export function serverBusyDelayMs({ retryAfterMs = null, consecutive = 1 } = {}) {
+  const base = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : SERVER_BUSY_DEFAULT_DELAY_MS;
+  const repeats = Math.min(16, Math.max(0, Math.trunc(Number(consecutive) || 1) - 1));
+  return Math.min(SERVER_BUSY_MAX_DELAY_MS, base * 2 ** repeats);
+}
+
+// The kernel messages that report something the holder did. "height", "status", "submission" and "ready" are
+// renders and echoes, sent after every poll; they are not a person.
+export const KERNEL_ACTIVITY_MESSAGES = Object.freeze(new Set(["started", "settled", "approved", "error", "reject-requested"]));
+
+export function createPollCadence({ isBusy = () => false, now = () => Date.now() } = {}) {
+  let lastActivityAt = -Infinity;
+  const lastSeen = new Map();
+
+  return {
+    noteActivity() {
+      lastActivityAt = now();
+    },
+    // What one read (`channel`) saw, as a string. Returns true, and counts as activity, when it differs from
+    // what the same read saw before; the first one after a reset does not.
+    noteObserved(channel, fingerprint) {
+      const previous = lastSeen.get(channel);
+      lastSeen.set(channel, fingerprint);
+      if (previous !== undefined && previous !== fingerprint) {
+        lastActivityAt = now();
+        return true;
+      }
+      return false;
+    },
+    // The share went away (lock, reset): nothing it saw is kept, and the next reads start a fresh comparison.
+    forgetObserved() {
+      lastSeen.clear();
+    },
+    intervalMs() {
+      return isBusy() || now() - lastActivityAt < RECENT_ACTIVITY_MS ? FAST_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS;
+    }
+  };
+}
+
+/**
+ * THE SHELL'S POLLING DECISIONS, all of them, so app.js holds none of its own: it reports what happened and asks
+ * this. It owns the cadence; app.js never touches it directly.
+ *
+ *   intervalMs()             what the scheduler re-arms with
+ *   attach(scheduler)        the scheduler a change brings forward
+ *   activity()               a person did something (opened, shown, focused, unlocked, touched)
+ *   kernelMessage(type)      activity only for KERNEL_ACTIVITY_MESSAGES: renders and echoes are not a person
+ *   observed(channel, fp)    what one read saw. A change, or a time-sensitive state, brings an armed idle timer
+ *                            forward: an answer that lands after the bundle read armed 15 s must not wait for it
+ *   adminRendered(snapshot)  an admin read reached the screen
+ *   paymentSigningStarted()  a payment round is about to sign; returns the function that ends THAT round only
+ *   paymentOutcome(outcome)  a payment round's answer
+ *   serverBusy(error, reader)  a poll read ("bundles", "admin" or "payment") was answered "server busy"
+ *                            (ServerBusyError): wait serverBusyDelayMs, doubled for each consecutive busy answer to
+ *                            THAT reader, and push an armed timer back to it
+ *   serverAnswered(reader)   that reader was answered: its busy streak is over
+ *   observe(reader, read)    the two above, from a read's own outcome; resolves or rejects as the read does
+ *   busyForMs()              how much of the longest busy wait is left (0 when none)
+ *   reset()                  lock or reset: forget what was seen, the payment wait, any round's signing and busy waits
+ *
+ * A BUSY WAIT WINS OVER EVERYTHING THAT WOULD MAKE THE POLL FAST: while it lasts it is a floor under every poll the
+ * scheduler starts (createPollScheduler minDelayMs: the cadence, a resume after an approval, a direct call), and
+ * nothing brings the timer forward (activity, a change, a payment round). Each reader keeps its own streak, so a
+ * bundle read that is answered does not wipe out the admin or payment reads still being told "busy" (a server
+ * without the consolidated poll answers each on its own).
+ *
+ * It holds the poll fast (intervalMs) while something is time-sensitive: a bank renewal, a live bank request or a
+ * person awaited in the Nordea ID app (adminRequestIsActive), a rejection still out, a payment round signing, a
+ * payment the bank is waiting on.
+ */
+export function createPollShell({
+  bankAccessState = () => "ok",
+  rejectionPending = () => false,
+  adminSnapshot = () => null,
+  hasShare = () => false,
+  now = () => Date.now()
+} = {}) {
+  let scheduler = null;
+  let paymentWaiting = false;
+  const signingRounds = new Set();
+  const busyReaders = new Map(); // reader -> { streak, until }
+  const busyForMs = () => {
+    let left = 0;
+    for (const { until } of busyReaders.values()) left = Math.max(left, until - now());
+    return left;
+  };
+
+  function isTimeSensitive() {
+    if (bankAccessState() === "renewing" || rejectionPending() || signingRounds.size > 0) {
+      return true;
+    }
+    if (hasShare() && paymentWaiting) {
+      return true;
+    }
+    return adminRequestIsActive(adminSnapshot());
+  }
+
+  const cadence = createPollCadence({ isBusy: isTimeSensitive, now });
+  const expedite = () => {
+    if (busyForMs() === 0) scheduler?.expedite(FAST_POLL_INTERVAL_MS);
+  };
+  const expediteIfFast = () => {
+    if (cadence.intervalMs() === FAST_POLL_INTERVAL_MS) {
+      expedite();
+    }
+  };
+
+  const shell = {
+    intervalMs: () => Math.max(cadence.intervalMs(), busyForMs()),
+    attach(pollScheduler) {
+      scheduler = pollScheduler;
+    },
+    activity() {
+      cadence.noteActivity();
+      expedite();
+    },
+    kernelMessage(type) {
+      if (KERNEL_ACTIVITY_MESSAGES.has(type)) {
+        shell.activity();
+      }
+    },
+    observed(channel, fingerprint) {
+      cadence.noteObserved(channel, fingerprint);
+      expediteIfFast();
+    },
+    adminRendered(snapshot) {
+      shell.observed("admin", JSON.stringify([snapshot?.identity ?? null, snapshot?.suppression ?? null,
+        Boolean(snapshot?.bankApprovalWaiting), snapshot?.error ?? "", snapshot?.flowProgress ?? null]));
+    },
+    paymentSigningStarted() {
+      const round = {};
+      signingRounds.add(round);
+      expedite();
+      return () => {
+        signingRounds.delete(round);
+      };
+    },
+    paymentOutcome(outcome) {
+      paymentWaiting = outcome?.reason === "awaiting_payment_authorization";
+      shell.observed("payment", JSON.stringify([Boolean(outcome?.authorized), outcome?.reason ?? null, outcome?.bundleId ?? null]));
+      if (outcome?.authorized) {
+        // The bank now has an authorization to act on; its answer is what the next polls are for.
+        shell.activity();
+      }
+    },
+    serverBusy(error, reader = "bundles") {
+      const streak = (busyReaders.get(reader)?.streak ?? 0) + 1;
+      const delay = serverBusyDelayMs({ retryAfterMs: error?.retryAfterMs ?? null, consecutive: streak });
+      busyReaders.set(reader, { streak, until: now() + delay });
+      // An answer that lands after the run re-armed the timer (an admin or payment read) still holds it back.
+      scheduler?.postpone?.(busyForMs());
+    },
+    serverAnswered(reader = "bundles") {
+      busyReaders.delete(reader);
+    },
+    // A poll read reported under its reader: answered ends that reader's streak, "busy" counts towards its wait, and
+    // the read's own outcome is passed on unchanged.
+    observe(reader, read) {
+      return Promise.resolve(read).then((value) => {
+        shell.serverAnswered(reader);
+        return value;
+      }, (error) => {
+        if (error?.name === "ServerBusyError") {
+          shell.serverBusy(error, reader);
+        }
+        throw error;
+      });
+    },
+    busyForMs,
+    reset() {
+      cadence.forgetObserved();
+      paymentWaiting = false;
+      signingRounds.clear();
+      busyReaders.clear();
+    }
+  };
+  return shell;
 }
 
 /**
@@ -315,6 +555,10 @@ export function createBankAccessGuard({
     hold = owner;
   }
 
+  function joinsPass() {
+    return Boolean(pass && pass.generation === generation && now() - pass.startedAt < joinMs);
+  }
+
   function settle(owner, result) {
     if (pass !== owner) return; // superseded or invalidated: its answer means nothing now
     pass = null;
@@ -358,9 +602,13 @@ export function createBankAccessGuard({
       outcome = "ok";
       publish(previous);
     },
-    // Called on every poll run. Joins a young pass of this generation, or starts one.
-    poll() {
-      if (pass && pass.generation === generation && now() - pass.startedAt < joinMs) {
+    // Would poll() join a pass already running, rather than start one? Asked synchronously right before it.
+    joinsPass,
+    // Called on every poll run. Joins a young pass of this generation, or starts one. `extra` goes to runPass only
+    // for a pass this call STARTS (the run's own initial read, e.g. its consolidated poll); a joined pass never
+    // sees it.
+    poll(extra = {}) {
+      if (joinsPass()) {
         return pass.promise;
       }
       const owner = { generation, startedAt: now(), promise: null };
@@ -377,7 +625,7 @@ export function createBankAccessGuard({
         publish(previous);
       };
       owner.promise = Promise.resolve()
-        .then(() => runPass({ isCurrent, onAutoSignable }))
+        .then(() => runPass({ ...extra, isCurrent, onAutoSignable }))
         .catch(() => null)
         .then((result) => settle(owner, result));
       return owner.promise;
@@ -406,6 +654,22 @@ export function withTimeout(promise, ms, { setTimer = (fn, delay) => setTimeout(
 }
 
 /**
+ * A read given up on at `timeoutMs` (withTimeout), which also gives up on what it would still start: the read is
+ * handed `{ assertStillValid }`, the caller's guard (`options.assertStillValid`) AND "not yet given up on", so a late
+ * fallback it starts after the timeout (a 404 from a server without the consolidated poll, a part it left out) is
+ * refused rather than signed for a pass that has moved on (api-client.js take).
+ */
+export function abandonableRead(read, timeoutMs = ADMIN_FETCH_TIMEOUT_MS) {
+  return (options = {}) => {
+    let abandoned = false;
+    const stillWanted = () => !abandoned && (options.assertStillValid?.() ?? true);
+    return withTimeout(Promise.resolve().then(() => read({ assertStillValid: stillWanted })), timeoutMs).finally(() => {
+      abandoned = true;
+    });
+  };
+}
+
+/**
  * One renewal pass over the real admin-request controller: refresh, sign what may be signed unattended,
  * then check once more — that last answer is what the guard classifies, because a chain ending "paused"
  * can mean done or backing off, and only the service can say which.
@@ -418,10 +682,16 @@ export function withTimeout(promise, ms, { setTimer = (fn, delay) => setTimeout(
 export function createAdminRenewalPass({ controller, runChain, render = () => {} }) {
   let chainOwner = null; // the isCurrent of the pass whose chain is running
 
-  return async function runRenewalPass({ isCurrent = () => true, onAutoSignable = () => {} } = {}) {
+  // `initialFetch` (optional) answers this pass's FIRST refresh only, the one the poll run that started it made in
+  // its consolidated request. Every later refresh, the chain's own included, asks the endpoint: a snapshot taken
+  // before a step was submitted must never be read after it.
+  return async function runRenewalPass({ isCurrent = () => true, onAutoSignable = () => {}, initialFetch } = {}) {
     // A chain in flight runs its own refresh before every step; refreshing underneath it would only churn.
     if (chainOwner?.()) return null;
-    const seen = await controller.refresh();
+    // The pass's own guard goes into every refresh it makes, so a lock during a read's nonce round-trip stops it
+    // before the share signs again (the consolidated read already carries the poll run's guard).
+    // `initialFetch` gets it too: if it falls back to the endpoint, that request is this pass's own (api-client.js take).
+    const seen = await controller.refresh(initialFetch, { assertStillValid: isCurrent });
     if (!isCurrent()) return null;
     render();
     const snap = controller.snapshot();
@@ -436,7 +706,7 @@ export function createAdminRenewalPass({ controller, runChain, render = () => {}
       if (chainOwner === isCurrent) chainOwner = null;
     }
     if (!isCurrent()) return null;
-    const after = await controller.refresh();
+    const after = await controller.refresh(undefined, { assertStillValid: isCurrent });
     if (isCurrent()) render();
     return after;
   };
