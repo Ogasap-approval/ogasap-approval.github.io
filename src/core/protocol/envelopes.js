@@ -54,12 +54,13 @@ const MAX_BODY_BASE64URL_LENGTH = 350000;
 const BANK_SIGNED_HEADER_COUNT = 5;
 const BANK_READ_SIGNED_HEADER_COUNT = 3;
 const MAX_POLLING_CAPABILITY_REQUESTS = 2500;
-// The pre-signed status-polling horizons a package may claim, in hours. 96 is the current phone's: a payout
-// dated over a weekend executes up to about 83 hours after its approval (Friday 13:25 to Monday 24:00), which
-// 72 hourly capabilities do not reach. 72 is what the previous release signed, so a verifier on this version
-// still accepts those packages during a rollout. Everything else about a package is checked against the
-// horizon it claims, never against the other one.
-export const POLLING_CAPABILITY_ACCEPTED_HORIZON_HOURS = Object.freeze([72, 96]);
+// The pre-signed status-polling horizons a package may claim, in hours. 96 is the phone's ordinary one: a
+// payout dated over a weekend executes up to about 83 hours after its approval (Friday 13:25 to Monday 24:00).
+// 168 is what it signs when a payout is dated more than three days out, over a long holiday: up to about 155
+// hours (13:25 to the end of the sixth day, SE_EXECUTION_DATE_MAX_GAP_DAYS). 72 is what an older release
+// signed, and is still accepted. Everything else about a package is checked against the horizon it claims,
+// never against another one.
+export const POLLING_CAPABILITY_ACCEPTED_HORIZON_HOURS = Object.freeze([72, 96, 168]);
 const MAX_POLLING_EXTERNAL_IDS = 20;
 const ORIGINATING_HOST_HEADER = /^x-[a-z0-9-]+-originating-host$/u;
 const ORIGINATING_DATE_HEADER = /^x-[a-z0-9-]+-originating-date$/u;

@@ -1,14 +1,22 @@
 import { base64urlToBytes, utf8Decode } from "./core/crypto/bytes.js";
+import { requestedExecutionDateOfBankBodyV1 } from "./core/protocol/envelopes.js";
+import { stockholmDateAndSeconds } from "./core/protocol/se-execution-date.js";
 
 // 96, not 72: a payout dated over a weekend executes up to about 83 hours after its approval. The core
 // validator still accepts the 72 hours of the previous release (POLLING_CAPABILITY_ACCEPTED_HORIZON_HOURS).
 export const POLLING_CAPABILITY_HORIZON_HOURS = 96;
+// For a bundle with a payout dated further out than 96 hours can reach, over Easter, Christmas or New Year.
+// Seven whole days cover the longest wait the date rule gives (SE_EXECUTION_DATE_MAX_GAP_DAYS, six days) from
+// any time of day to the end of the execution date. Only such a bundle pays for the extra signatures.
+export const POLLING_CAPABILITY_LONG_HORIZON_HOURS = 168;
+// Four whole days (96 hours) reach the end of a date at most three days on.
+const MAX_GAP_DAYS_WITHIN_ORDINARY_HORIZON = 3;
 export const POLLING_CAPABILITY_SLOT_INTERVAL_MINUTES = 60;
 
 // WHERE THE FIRST READ CAPABILITY IS DATED, and why it is now the approval instant rather than half an
 // hour after it.
 //
-// The phone pre-signs one read GET per hourly slot across the 96h horizon. The service replays the newest
+// The phone pre-signs one read GET per hourly slot across the horizon. The service replays the newest
 // slot that has ALREADY OPENED; it never replays a future-dated one, because Nordea refuses those outright
 // (`401 error.date.invalid`, "X-Nordea-Originating-Date header points to date from the future"). So the
 // offset is not a delay before the first read is DUE — it is a span during which no replayable capability
@@ -43,7 +51,6 @@ export const POLLING_CAPABILITY_SLOT_INTERVAL_MINUTES = 60;
 // the cadence, not in the schedule.
 export const POLLING_CAPABILITY_SLOT_OFFSET_MINUTES = 0;
 
-export const POLLING_CAPABILITY_SLOT_COUNT = POLLING_CAPABILITY_HORIZON_HOURS;
 export const POLLING_CAPABILITY_EXTERNAL_ID_CHUNK_SIZE = 20;
 export const DEFAULT_DETERMINISTIC_POLLING_PATHS = [];
 
@@ -67,6 +74,19 @@ function externalIdFromPaymentInput(input) {
     throw new Error(`payment ${input.request_id} is missing external_id`);
   }
   return body.external_id;
+}
+
+/**
+ * The horizon to sign for: the ordinary one, or the long one when any payout in the bundle is dated more than
+ * three Stockholm calendar days after the approval.
+ */
+export function pollingHorizonHoursForBundle(bundle, createdAt) {
+  const approvalDay = Date.parse(`${stockholmDateAndSeconds(createdAt).date}T00:00:00Z`);
+  const datedFurther = bundle.payment_inputs.some((input) => {
+    const date = requestedExecutionDateOfBankBodyV1(base64urlToBytes(input.body_base64url));
+    return Boolean(date) && (Date.parse(`${date}T00:00:00Z`) - approvalDay) / 86400000 > MAX_GAP_DAYS_WITHIN_ORDINARY_HORIZON;
+  });
+  return datedFurther ? POLLING_CAPABILITY_LONG_HORIZON_HOURS : POLLING_CAPABILITY_HORIZON_HOURS;
 }
 
 function chunks(values, size) {
@@ -104,8 +124,9 @@ function requestId(bundleId, scope, slotIndex, index) {
   return `${prefix}:${scope}:${slotIndex}:${index}`;
 }
 
-function defaultSlots(startMs) {
-  return Array.from({ length: POLLING_CAPABILITY_SLOT_COUNT }, (_, slotIndex) => ({
+// One slot per hour of the horizon.
+function defaultSlots(startMs, horizonHours) {
+  return Array.from({ length: horizonHours }, (_, slotIndex) => ({
     slot_index: slotIndex,
     originating_date: slotDate(startMs, slotIndex)
   }));
@@ -140,6 +161,7 @@ export function buildPollingCapabilityInputsV1({
   const externalIdChunks = chunks(externalIds, POLLING_CAPABILITY_EXTERNAL_ID_CHUNK_SIZE);
   const inputs = [];
   const requiredRequests = requirementRequests(requirements);
+  const horizonHours = pollingHorizonHoursForBundle(bundle, createdAtDate);
 
   if (requiredRequests) {
     for (const required of requiredRequests) {
@@ -163,7 +185,7 @@ export function buildPollingCapabilityInputsV1({
       });
     }
   } else {
-    for (const slot of defaultSlots(startMs)) {
+    for (const slot of defaultSlots(startMs, horizonHours)) {
       const originatingDate = slot.originating_date;
       const slotIndex = slot.slot_index;
       for (let chunkIndex = 0; chunkIndex < externalIdChunks.length; chunkIndex += 1) {
@@ -184,7 +206,7 @@ export function buildPollingCapabilityInputsV1({
   }
 
   if (!requiredRequests) {
-    for (const slot of defaultSlots(startMs)) {
+    for (const slot of defaultSlots(startMs, horizonHours)) {
       const originatingDate = slot.originating_date;
       const slotIndex = slot.slot_index;
       for (let index = 0; index < deterministicPaths.length; index += 1) {
@@ -207,8 +229,8 @@ export function buildPollingCapabilityInputsV1({
     version: "polling_capability_package_v1",
     bundle_id: bundle.bundle_id,
     created_at: requirements?.created_at ?? createdAtDate.toISOString(),
-    valid_until: requirements?.valid_until ?? new Date(startMs + POLLING_CAPABILITY_HORIZON_HOURS * 60 * 60_000).toISOString(),
-    horizon_hours: requirements?.horizon_hours ?? POLLING_CAPABILITY_HORIZON_HOURS,
+    valid_until: requirements?.valid_until ?? new Date(startMs + horizonHours * 60 * 60_000).toISOString(),
+    horizon_hours: requirements?.horizon_hours ?? horizonHours,
     slot_interval_minutes: requirements?.slot_interval_minutes ?? POLLING_CAPABILITY_SLOT_INTERVAL_MINUTES,
     requests: inputs
   };

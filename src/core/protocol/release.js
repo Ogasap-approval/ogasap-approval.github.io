@@ -7,5 +7,5 @@
 // protocol revisions carry different ids and fail closed with an explicit
 // `protocol_release_rejected` rather than an opaque signature failure.
 export const PROTOCOL_VERSION = "0.5.0";
-export const PROTOCOL_CORE_DIGEST_SHA256 = "872feb60b193e29a7b84357078416917e08f97b1e243b673d14daf7f4ee44328";
-export const PROTOCOL_RELEASE_ID = "0.5.0+core.872feb60b193e29a";
+export const PROTOCOL_CORE_DIGEST_SHA256 = "3803f7ddd447b4f98a65ee5665305ef30362afce3f3ac3cf30760cacb8c4a9bf";
+export const PROTOCOL_RELEASE_ID = "0.5.0+core.3803f7ddd447b4f9";

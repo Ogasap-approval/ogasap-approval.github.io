@@ -20,10 +20,12 @@ import { seBicForBban } from "./envelopes.js";
 // 13:25 is five minutes before Nordea's 13:30 cut-off, leaving time to finish the approval.
 export const SE_EXECUTION_DATE_CUTOFF = "13:25";
 const CUTOFF_SECONDS = 13 * 3600 + 25 * 60;
-// The longest wait the rule will date. The status polling capabilities cover 72 hours from approval; a
-// payout dated further out (the Thursday afternoon before Good Friday, five days) would outlive them, so
-// the rule returns null there and the payout stays undated.
-export const SE_EXECUTION_DATE_MAX_GAP_DAYS = 3;
+// The longest wait the rule will date, in calendar days. Six is the longest the Swedish banking calendar has
+// (Tuesday 23 December to Monday 29 December), so every late payout is dated, over Easter, Christmas and New
+// Year too. A payout left undated is not paid late: Nordea rejects it (error.payment.cutoff_exceeded). The
+// phone pre-signs status reads for 168 hours, seven whole days, when a payout is dated more than three days
+// out (pwa/src/polling-capabilities.js), which covers the last of these six days to its end.
+export const SE_EXECUTION_DATE_MAX_GAP_DAYS = 6;
 export const SE_EXECUTION_DATE_TIME_ZONE = "Europe/Stockholm";
 
 const NORDEA_SE_BIC = "NDEASESS";

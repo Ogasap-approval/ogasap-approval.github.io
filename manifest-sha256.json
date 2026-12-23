@@ -21,7 +21,7 @@
     },
     {
       "path": "service-worker.js",
-      "sha256": "26c3fc7ffd7f0a2ed5a20b74c87db2c6ecb31fb4ae54d122900440ca16f33823"
+      "sha256": "b0543094d0db00d898871edb43f26b7efa34c6482284dc41c3255a4582edbafa"
     },
     {
       "path": "src/admin-request.js",
@@ -41,7 +41,7 @@
     },
     {
       "path": "src/approval-result-text.js",
-      "sha256": "8dbdd6d494272f40632ea6f87f97f0db862eaf16376a684e73f5eb4b47b06be2"
+      "sha256": "add025b86ebf95f243d77fe6daf417859b52c4ac612d27796d724eb7b99d257a"
     },
     {
       "path": "src/approval-submission.js",
@@ -97,15 +97,15 @@
     },
     {
       "path": "src/core/protocol/envelopes.js",
-      "sha256": "dc0057a765d14471d2cb5a7a011315d7b2bab0f7098a39e84071d919f4b2daab"
+      "sha256": "f5148026bc37595b91b48cbbae3e97ad1a79973b779f460da01ee6595b1871cc"
     },
     {
       "path": "src/core/protocol/release.js",
-      "sha256": "a6a403ca2839290ec4a23f99cd2e81a507e5aa72bee0d910ac529ad7252141d7"
+      "sha256": "dee5fd26dbfabb51417dcd3070977bfc0540976e000aa229949fba753e892353"
     },
     {
       "path": "src/core/protocol/se-execution-date.js",
-      "sha256": "16e8af464edf58efea5e0c48bada45e14a3cc980e40c3d74619838ca7649ce12"
+      "sha256": "3352db3b7b4ed55b58c4ffaa70a198b1378cd3500aa9312aada4d4ef85830e8f"
     },
     {
       "path": "src/core/protocol/signing.js",
@@ -145,7 +145,7 @@
     },
     {
       "path": "src/polling-capabilities.js",
-      "sha256": "d794393d724ef2193006dd4f9898fb362880666797a7f3d6da1f4a18ff2851e1"
+      "sha256": "7e4a7b6ac224efd4608340a9ff06e216db31b6c654f8f4b419c72870a41ad5c9"
     },
     {
       "path": "src/qr-decode.js",
